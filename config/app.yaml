@@ -1,0 +1,22 @@
+# ZhengYuan_Visual 主配置示例
+app:
+  name: ZhengYuan_Visual
+  log_dir: logs
+  output_dir: output
+  tmp_dir: tmp
+
+video:
+  source: file          # file | rtsp | camera
+  path: ./sample.mp4
+  width: 1920
+  height: 1080
+  fps: 30
+
+inference:
+  model_path: models/model.bin
+  device: bpu           # bpu | cpu
+
+logging:
+  level: INFO
+  max_bytes: 10485760   # 单文件 10MB 轮转
+  backup_count: 10
