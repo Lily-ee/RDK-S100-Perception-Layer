@@ -1,22 +1,57 @@
-# ZhengYuan_Visual 主配置示例
+# ZhengYuan_Visual 主配置
+# 所有相对路径以项目根目录 ~/ZhengYuan_Visual/ 为基准
 app:
   name: ZhengYuan_Visual
   log_dir: logs
-  output_dir: output
   tmp_dir: tmp
+  lanes_config: config/lanes.yaml   # 车道 ROI 标定（独立文件，便于现场调整）
 
+# 输出：决策层同板，写本地 JSON 文件
+output:
+  path: /var/run/traffic-control/perception.json   # 决策层默认读取路径
+  atomic_write: true                                # 临时文件 + os.replace
+  rate_hz: null                                     # null=每帧(12.5Hz)；可设 2~5 节流
+  heartbeat_empty: true                             # 空场景也发心跳（契约 ≥2Hz）
+
+# 时间戳
+time:
+  clock: realtime          # CLOCK_REALTIME（NTP），epoch 秒
+  capture_source: sei      # 采集时刻来源：sei | rtcp_sr | decode_time
+  slot_ms: 80              # 时间槽（4K@12.5），同槽同 observed_at
+  # 注意：四台相机尚未 NTP 同步，SEI 为各相机自身时钟，跨相机「同一时刻同一时间戳」
+  #       目前无法由 SEI 直接保证；真实 RTSP 部署前需解决相机 NTP 同步或做 SEI 时钟偏移标定。
+
+# 视频源（Phase 1 用 MP4 回放，未来换 RTSP/TCP）
 video:
-  source: file          # file | rtsp | camera
-  path: ./sample.mp4
-  width: 1920
-  height: 1080
-  fps: 30
+  transport: tcp
+  streams:
+    - {id: 0, name: camera_north, dir: north, type: file, src: "video/20260914/north0914.mp4", fps: 12.5, w: 3840, h: 2160}
+    - {id: 1, name: camera_east,  dir: east,  type: file, src: "video/20260914/east0914.mp4",  fps: 12.5, w: 3840, h: 2160}
+    - {id: 2, name: camera_south, dir: south, type: file, src: "video/20260914/south0914.mp4", fps: 12.5, w: 3840, h: 2160}
+    - {id: 3, name: camera_west,  dir: west,  type: file, src: "video/20260914/west0914.mp4",  fps: 12.5, w: 3840, h: 2160}  # west 实测 12.43 按 12.5 对齐
 
-inference:
-  model_path: models/model.bin
-  device: bpu           # bpu | cpu
+# 模型（.hbm 由用户后续手动放入，此处占位）
+model:
+  path: models/TODO_yolov11n.hbm   # 待放入 .hbm 后改为实际文件名
+  input_w: 960
+  input_h: 960
+  classes: TODO                    # 待 .hbm 确定后填入实际类别与索引
+  score_thres: 0.25
+  nms_thres: 0.45
 
-logging:
-  level: INFO
-  max_bytes: 10485760   # 单文件 10MB 轮转
-  backup_count: 10
+# 跟踪
+tracker:
+  algorithm: bytetrack
+  track_thresh: 0.3        # RDK sample run.sh 用 0.3；上游 ByteTrack 默认 0.5（实现时以实测为准）
+  match_thresh: 0.8        # TODO 实现时从官方 sample 源码核对默认值
+  track_buffer: 30         # TODO 实现时核对默认值
+  global_offset: 100000000 # track_id 命名空间偏移：(index+1)*1e8
+
+# 测速（Phase 1 不启用，speed_mps=null；标定值见 lanes.yaml）
+speed:
+  enabled: false
+
+# 下游占用（Phase 1 全部发 null；未来多路口联动，由下一路口边缘机提供）
+downstream:
+  enabled: false
+  directions: [north_through, north_left, east_through, east_left, south_through, south_left, west_through, west_left]
