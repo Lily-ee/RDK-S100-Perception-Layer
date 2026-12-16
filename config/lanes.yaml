@@ -1,6 +1,6 @@
 # 车道 ROI 标定（由「四路口roi标定参数.md」转换；坐标为 4K 像素）
 # 检测框在模型输入(960)坐标，判 lane 前需将 ROI 缩到 960 或检测框放大回 4K
-coordinate_base: "4K(3840x2160)"
+coordinate_base: "4K(4096×2160)"
 
 lanes:
   north:

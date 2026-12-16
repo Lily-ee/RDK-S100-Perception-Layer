@@ -25,10 +25,10 @@ time:
 video:
   transport: tcp
   streams:
-    - {id: 0, name: camera_north, dir: north, type: file, src: "video/20260914/north0914.mp4", fps: 12.5, w: 3840, h: 2160}
-    - {id: 1, name: camera_east,  dir: east,  type: file, src: "video/20260914/east0914.mp4",  fps: 12.5, w: 3840, h: 2160}
-    - {id: 2, name: camera_south, dir: south, type: file, src: "video/20260914/south0914.mp4", fps: 12.5, w: 3840, h: 2160}
-    - {id: 3, name: camera_west,  dir: west,  type: file, src: "video/20260914/west0914.mp4",  fps: 12.5, w: 3840, h: 2160}  # west 实测 12.43 按 12.5 对齐
+    - {id: 0, name: camera_north, dir: north, type: file, src: "video/20260914/north0914.mp4", fps: 12.5, w: 4096, h: 2160}
+    - {id: 1, name: camera_east,  dir: east,  type: file, src: "video/20260914/east0914.mp4",  fps: 12.5, w: 4096, h: 2160}
+    - {id: 2, name: camera_south, dir: south, type: file, src: "video/20260914/south0914.mp4", fps: 12.5, w: 4096, h: 2160}
+    - {id: 3, name: camera_west,  dir: west,  type: file, src: "video/20260914/west0914.mp4",  fps: 12.5, w: 4096, h: 2160}  # west 实测 12.43 按 12.5 对齐
 
 # 模型（.hbm 由用户后续手动放入，此处占位）
 model:
