@@ -28,6 +28,11 @@ models/*.ckpt
 video/*
 !video/README.md
 
+# 解码模块构建产物（不入库）
+src/decode/build/
+src/decode/vdec
+*.nv12
+
 # 编辑器/系统
 .vscode/
 .idea/
