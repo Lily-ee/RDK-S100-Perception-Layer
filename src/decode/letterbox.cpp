@@ -61,10 +61,13 @@ bool ComposeLetterbox(const LetterboxParams& p, const uint8_t* content_y,
   std::memset(canvas_uv, kLetterboxPadUV,
               static_cast<size_t>(canvas) * canvas / 2);
   for (int r = 0; r < cch; ++r) {
-    // Each content UV row is cw bytes (ccw pairs of U,V).
+    // Each content UV row is cw bytes (ccw pairs of U,V). In NV12 the UV
+    // plane uses the same row stride as the Y plane; the PYM output's
+    // vstride field is the luma plane height (506), not the UV row stride.
+    (void)content_vstride;
     std::memcpy(canvas_uv + static_cast<size_t>(uv_pad_y + r) * canvas +
                     uv_pad_x * 2,
-                content_uv + static_cast<size_t>(r) * content_vstride, cw);
+                content_uv + static_cast<size_t>(r) * content_stride, cw);
   }
   return true;
 }
