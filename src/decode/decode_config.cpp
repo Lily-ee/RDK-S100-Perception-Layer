@@ -239,6 +239,53 @@ bool LoadTimeOptions(const std::string& yaml_path, TimeOptions* out,
   return true;
 }
 
+bool LoadShmOptions(const std::string& yaml_path, ShmOptions* out,
+                    std::string* error) {
+  if (out == nullptr) return false;
+  std::ifstream g(yaml_path);
+  if (!g) {
+    if (error) *error = "cannot open " + yaml_path;
+    return false;
+  }
+  bool in_shm = false;
+  std::string line;
+  while (std::getline(g, line)) {
+    line = StripComment(line);
+    if (line.empty()) continue;
+    if (line[0] != ' ' && line[0] != '\t') {
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      in_shm = (Trim(line.substr(0, colon)) == "shm");
+      continue;
+    }
+    if (!in_shm) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    const std::string key = Trim(line.substr(0, colon));
+    std::string val = Trim(line.substr(colon + 1));
+    if (!val.empty() && (val[0] == '"' || val[0] == '\'')) {
+      const char q = val[0];
+      const size_t endq = val.find(q, 1);
+      if (endq != std::string::npos) val = val.substr(1, endq - 1);
+    }
+    if (key == "name" && !val.empty()) {
+      if (val[0] != '/') {
+        if (error) *error = "shm.name must start with '/'";
+        return false;
+      }
+      out->name = val;
+    } else if (key == "slots_per_stream" && !val.empty()) {
+      long v = std::strtol(val.c_str(), nullptr, 10);
+      if (v <= 0 || v > 1024) {
+        if (error) *error = "shm.slots_per_stream must be 1..1024";
+        return false;
+      }
+      out->slots_per_stream = static_cast<int>(v);
+    }
+  }
+  return true;
+}
+
 bool ValidateStreamConfig(const StreamConfig& sc, std::string* error) {
   if (sc.name.empty()) {
     if (error) *error = "stream " + std::to_string(sc.id) + ": name is empty";

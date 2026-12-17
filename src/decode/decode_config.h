@@ -29,6 +29,12 @@ struct TimeOptions {
   int slot_ms = 80;                    // observed_at slot size in ms
 };
 
+// Shared-memory bridge options (config/app.yaml `shm:` section).
+struct ShmOptions {
+  std::string name = "/zhenguan_visual_frames";  // POSIX shm object name
+  int slots_per_stream = 8;                      // ring slots per stream
+};
+
 // Minimal parser for config/app.yaml `video.streams` (list of flow-style
 // maps). Only the fields the decode module needs are extracted; unknown
 // content is ignored. Returns false on malformed input.
@@ -44,6 +50,10 @@ bool LoadVideoOptions(const std::string& yaml_path, VideoOptions* out,
 // Parses the time-level options (`time.capture_source`, `time.slot_ms`).
 bool LoadTimeOptions(const std::string& yaml_path, TimeOptions* out,
                      std::string* error);
+
+// Parses the shm-level options (`shm.name`, `shm.slots_per_stream`).
+bool LoadShmOptions(const std::string& yaml_path, ShmOptions* out,
+                    std::string* error);
 
 // Validates a stream entry: type must be "file" or "rtsp"; a file src must
 // not be an rtsp:// URL, and an rtsp src must be one. Returns false with a

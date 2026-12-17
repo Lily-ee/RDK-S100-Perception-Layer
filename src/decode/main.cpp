@@ -7,8 +7,8 @@
 //
 //   --config   主配置（读取 video.streams 的 4 路源）
 //   --frames   每路最多解码的包数（未指定 = 全部）
-//   --keep     每路把前 N 帧的 4K NV12 写入文件（未指定 = 不写；调试用）
-//   --out-dir  输出目录（默认 output/decode）
+//   --keep     每路把前 N 帧的 4K NV12 写入文件（未指定 = 不写；调试用，需 --out-dir）
+//   --out-dir  可选：额外把 960 NV12 + meta 写文件到此目录（默认只写共享内存）
 //   --stream   只解码指定 id 的一路（调试用）
 //
 // 默认流程（打时间戳并入默认流程，无开关）：
@@ -16,7 +16,8 @@
 //   StreamSource(file/rtsp) → HbVdec(VPU 硬解 4K) →
 //   HbVps(VPS PYM 全幅缩放 → 960x506) → letterbox 补边 → 960x960 NV12 +
 //   FrameMeta{stream_id, seq, buf_id, ts_capture, observed_at}。
-//   每路输出：<out-dir>/<name>_960.nv12 与 <out-dir>/<name>_meta.jsonl。
+//   每帧发布到共享内存帧池 + 每路元数据环形缓冲（src/common/frame_shm）。
+//   加 --out-dir 时同时写文件：<out-dir>/<name>_960.nv12 与 <name>_meta.jsonl。
 //
 // 时间戳：capture_source=sei 时从 SEI 取采集时刻（找不到时回退到
 // CLOCK_REALTIME 并打印警告）；capture_source=decode_time 时用帧回调时刻
@@ -34,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/common/frame_shm.h"
 #include "adapt/hb_vdec.h"
 #include "adapt/hb_vps.h"
 #include "src/decode/decode_config.h"
@@ -51,7 +53,7 @@ struct Options {
   std::string config = "config/app.yaml";
   int frames = -1;        // -1 = all
   int keep = -1;          // -1 = no raw 4K file written; 0 = all; N = first N
-  std::string out_dir = "output/decode";
+  std::string out_dir;    // "" = shared memory only (default); else dump files here
   int stream = -1;        // -1 = all streams
 };
 
@@ -74,9 +76,9 @@ void PrintUsage(const char* prog) {
       "  --frames N   max packets per stream (default: all)\n"
       "  --keep N     write first N 4K NV12 frames per stream (debug only);\n"
       "               default: do not write 4K files\n"
-      "  --out-dir    output directory (default output/decode)\n"
+      "  --out-dir    optional file dump directory (default: shared memory only)\n"
       "  --stream ID  decode only this stream id\n"
-      "Default flow always writes 960x960 NV12 + FrameMeta (no switch).\n",
+      "Default flow publishes 960x960 NV12 + FrameMeta to shared memory.\n",
       prog);
 }
 
@@ -157,7 +159,8 @@ double NowRealtimeSeconds() {
 }
 
 StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
-                    const TimeOptions& topt, const Options& opt) {
+                    const TimeOptions& topt, const Options& opt,
+                    zy_shm::FrameShmWriter* shm) {
   StreamResult r;
   r.id = sc.id;
   r.name = sc.name;
@@ -218,36 +221,39 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
   Nv12FileSink sink;
   Nv12FileSink scaled_sink;
   FILE* meta_file = nullptr;
-  const bool want_write = (opt.keep >= 0);
+  const bool want_dump = !opt.out_dir.empty();
+  const bool want_write = want_dump && (opt.keep >= 0);
   const std::string out_path = opt.out_dir + "/" + sc.name + ".nv12";
   const std::string scaled_path = opt.out_dir + "/" + sc.name + "_960.nv12";
   const std::string meta_path = opt.out_dir + "/" + sc.name + "_meta.jsonl";
-  if (want_write && !sink.Open(out_path)) {
-    r.error = "cannot open output: " + out_path;
-    dec.Close();
-    return r;
-  }
   if (!vps.Open(src_w, src_h, scaled_w, scaled_h)) {
     r.error = "vps open failed";
-    if (want_write) sink.Close();
     dec.Close();
     return r;
   }
-  if (!scaled_sink.Open(scaled_path)) {
+  if (want_write && !sink.Open(out_path)) {
+    r.error = "cannot open output: " + out_path;
+    vps.Close();
+    dec.Close();
+    return r;
+  }
+  if (want_dump && !scaled_sink.Open(scaled_path)) {
     r.error = "cannot open scaled output: " + scaled_path;
-    vps.Close();
     if (want_write) sink.Close();
+    vps.Close();
     dec.Close();
     return r;
   }
-  meta_file = std::fopen(meta_path.c_str(), "w");
-  if (meta_file == nullptr) {
-    r.error = "cannot open meta file: " + meta_path;
-    scaled_sink.Close();
-    vps.Close();
-    if (want_write) sink.Close();
-    dec.Close();
-    return r;
+  if (want_dump) {
+    meta_file = std::fopen(meta_path.c_str(), "w");
+    if (meta_file == nullptr) {
+      r.error = "cannot open meta file: " + meta_path;
+      scaled_sink.Close();
+      if (want_write) sink.Close();
+      vps.Close();
+      dec.Close();
+      return r;
+    }
   }
 
   // 960x960 letterbox canvas buffers (Y: 960*960, UV: 480*480*2).
@@ -259,7 +265,10 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
   uint64_t decoded = 0;
   uint64_t written = 0;
   uint64_t scaled = 0;
-  uint32_t seq = 0;
+  uint32_t seq = shm != nullptr
+                     ? static_cast<uint32_t>(shm->resume_seq(
+                           static_cast<uint64_t>(sc.id)))
+                     : 0;
   bool write_failed = false;
   const uint64_t keep_limit =
       (opt.keep > 0) ? static_cast<uint64_t>(opt.keep) : 0;  // 0 = unlimited
@@ -269,20 +278,14 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
   bool warned_no_sei = false;
   const double slot = static_cast<double>(topt.slot_ms) / 1000.0;
 
-  // VPS result callback: compose the letterbox canvas and write it.
+  // VPS result callback: compose the letterbox canvas (consumed right after
+  // Scale() returns, in the frame callback below).
   vps.SetOutCallback([&](const uint8_t* y, const uint8_t* uv, int /*w*/, int /*h*/,
                          int stride, int vstride) {
     if (!ComposeLetterbox(lb, y, uv, stride, vstride, canvas_y.data(),
                           canvas_uv.data())) {
       write_failed = true;
-      return;
     }
-    if (!scaled_sink.Write(canvas_y.data(), canvas_uv.data(), kCanvas, kCanvas,
-                           kCanvas, kCanvas)) {
-      write_failed = true;
-      return;
-    }
-    ++scaled;
   });
 
   dec.SetFrameCallback([&](const uint8_t* y, const uint8_t* uv, int w, int h,
@@ -319,20 +322,34 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
       write_failed = true;
       return;
     }
-    FrameMeta m;
-    m.stream_id = static_cast<uint32_t>(sc.id);
-    m.seq = seq++;
-    m.buf_id = 0;
-    m.ts_capture = ts_capture;
-    m.observed_at = observed_at;
-    if (std::fprintf(meta_file,
-                     "{\"stream_id\":%u,\"seq\":%u,\"buf_id\":%u,"
-                     "\"ts_capture\":%.6f,\"observed_at\":%.6f}\n",
-                     m.stream_id, m.seq, m.buf_id, m.ts_capture,
-                     m.observed_at) < 0) {
+    if (write_failed) {
+      return;  // ComposeLetterbox failed inside the VPS callback
+    }
+    ++scaled;
+    if (shm != nullptr &&
+        !shm->Write(static_cast<uint64_t>(sc.id), seq, ts_capture, observed_at,
+                    canvas_y.data(), canvas_uv.data())) {
       write_failed = true;
       return;
     }
+    if (want_dump) {
+      const uint64_t buf_id = seq % shm->slots_per_stream();
+      if (!scaled_sink.Write(canvas_y.data(), canvas_uv.data(), kCanvas, kCanvas,
+                             kCanvas, kCanvas)) {
+        write_failed = true;
+        return;
+      }
+      if (std::fprintf(meta_file,
+                       "{\"stream_id\":%u,\"seq\":%u,\"buf_id\":%llu,"
+                       "\"ts_capture\":%.6f,\"observed_at\":%.6f}\n",
+                       static_cast<unsigned>(sc.id), seq,
+                       static_cast<unsigned long long>(buf_id),
+                       ts_capture, observed_at) < 0) {
+        write_failed = true;
+        return;
+      }
+    }
+    ++seq;
   });
 
   int packets = 0;
@@ -436,6 +453,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "config error: %s\n", err.c_str());
     return 2;
   }
+  ShmOptions shopt;
+  if (!LoadShmOptions(opt.config, &shopt, &err)) {
+    std::fprintf(stderr, "config error: %s\n", err.c_str());
+    return 2;
+  }
   for (const auto& s : streams) {
     std::string verr;
     if (!ValidateStreamConfig(s, &verr)) {
@@ -451,7 +473,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "no matching stream\n");
     return 2;
   }
-  {
+  if (!opt.out_dir.empty()) {
     std::error_code ec;
     std::filesystem::create_directories(opt.out_dir, ec);
     if (ec) {
@@ -459,6 +481,16 @@ int main(int argc, char** argv) {
                    ec.message().c_str());
       return 2;
     }
+  }
+
+  // Shared-memory frame pool sized by the total configured streams (ids 0..n-1
+  // address the per-stream rings; --stream still writes into its own id's ring).
+  zy_shm::FrameShmWriter shm;
+  if (!shm.Open(shopt.name, static_cast<uint64_t>(streams.size()),
+                static_cast<uint64_t>(shopt.slots_per_stream), kCanvas,
+                kCanvas)) {
+    std::fprintf(stderr, "shm open failed: %s\n", shm.error().c_str());
+    return 2;
   }
 
   const size_t n = selected.size();
@@ -469,10 +501,11 @@ int main(int argc, char** argv) {
     // Bind decode thread i to CPU1..4 by stream sequence index (i), not id.
     threads.emplace_back([&, i]() {
       results[i] = RunOne(selected[i], 1 + static_cast<int>(i), vopt, topt,
-                          opt);
+                          opt, &shm);
     });
   }
   for (auto& t : threads) t.join();
+  shm.Close();
 
   int rc = 0;
   for (const auto& r : results) {

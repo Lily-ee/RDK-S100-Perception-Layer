@@ -7,7 +7,7 @@ TARGET := vdec
 ROOT := ../..
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread -I$(ROOT)
-LDFLAGS ?= -pthread
+LDFLAGS ?= -pthread -lrt
 
 # Horizon media codec + memory + VPS (PYM) SDK
 HB_ROOT := $(HOBOT_ROOTFS_DIR)
@@ -27,6 +27,7 @@ OBJS := $(OBJDIR)/hb_vdec.o \
         $(OBJDIR)/stream_source.o \
         $(OBJDIR)/decode_config.o \
         $(OBJDIR)/frame_sink.o \
+        $(OBJDIR)/frame_shm.o \
         $(OBJDIR)/main.o
 DEPS := $(OBJS:.o=.d)
 
@@ -41,6 +42,9 @@ $(OBJDIR)/hb_vdec.o: $(ROOT)/adapt/hb_vdec.cpp | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(INCS) -MMD -MP -c $< -o $@
 
 $(OBJDIR)/hb_vps.o: $(ROOT)/adapt/hb_vps.cpp | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) $(INCS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/frame_shm.o: $(ROOT)/src/common/frame_shm.cpp | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(INCS) -MMD -MP -c $< -o $@
 
 $(OBJDIR)/%.o: %.cpp | $(OBJDIR)

@@ -36,6 +36,11 @@ video:
   # 实拍视频真实分辨率一致，代码会按 src.width()/height() 校验）：
   #   - {id: 0, name: camera_north, dir: north, type: rtsp, src: "rtsp://<cam_ip>:554/stream", fps: 12.5, w: 4096, h: 2160}
 
+# 共享内存桥（解码侧 C++ → 推理侧 Python，architecture §5/§6）
+shm:
+  name: /zhenguan_visual_frames   # POSIX shm 对象名（必须以 / 开头）
+  slots_per_stream: 8             # 每路环形槽数（丢旧取新背压）
+
 # 模型（.hbm 由用户后续手动放入，此处占位）
 model:
   path: models/TODO_yolov11n.hbm   # 待放入 .hbm 后改为实际文件名
