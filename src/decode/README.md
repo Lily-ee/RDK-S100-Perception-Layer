@@ -40,8 +40,9 @@ make -C src/decode clean
 - w/h 校验：以 `src.width()/height()` 为准；config 的 w/h 必须与视频实际尺寸一致，
   不一致 → 该路报错失败。
 
-## 时间戳（config/app.yaml `time.capture_source`）
+## 时间戳（config/app.yaml `time.capture_source`，当前设为 `decode_time`）
 
+- 当前配置：`decode_time`（MP4 回放阶段：4 路 mp4 的 SEI 为 type 229、1 字节 payload，不含时间）。
 - `sei`：从 H.264 SEI（payloadType 5, user_data_unregistered，16 字节 UUID + 8/4 字节
   epoch）解析采集时刻；**当前 4 路 MP4 的 SEI 为 type 229、1 字节 payload，不含时间**，
   因此自动回退为 CLOCK_REALTIME（解码帧回调时刻）并打印一次 warning。

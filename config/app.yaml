@@ -16,7 +16,7 @@ output:
 # 时间戳
 time:
   clock: realtime          # CLOCK_REALTIME（NTP），epoch 秒
-  capture_source: sei      # 采集时刻来源：sei | rtcp_sr | decode_time
+  capture_source: decode_time  # 采集时刻来源：sei | rtcp_sr | decode_time（当前 MP4 无时间 SEI，用 decode_time）
   slot_ms: 80              # 时间槽（4K@12.5），同槽同 observed_at
   # 注意：四台相机尚未 NTP 同步，SEI 为各相机自身时钟，跨相机「同一时刻同一时间戳」
   #       目前无法由 SEI 直接保证；真实 RTSP 部署前需解决相机 NTP 同步或做 SEI 时钟偏移标定。
