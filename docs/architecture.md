@@ -111,11 +111,15 @@ struct FrameMeta {
 
 | 字段 | 语义 | 时钟来源 |
 |---|---|---|
-| `detections[].observed_at` / `downstream[].observed_at` | 视频处理时间（同刻同值） | NTP 采集时刻 → 80ms 槽量化 |
+| `detections[].observed_at` | 视频处理时间 | NTP 采集时刻 → 80ms 槽量化 |
+| `downstream[].observed_at` | 下游占位（occupancy=null）取组装时刻；真实下游测量取该测量帧 80ms 槽（待实现） | 组装时刻 `CLOCK_REALTIME` / NTP 槽 |
 | 顶层 `observed_at` | JSON 组装时间 | 组装/写入时刻 `CLOCK_REALTIME` |
 
 - 80ms 槽量化：`observed_at = floor(ts_capture / 0.08) * 0.08`，使 4 路近同时帧共享同一槽值【方案】。
 - 精度与 ≤now：时间戳用 `double`(float64) 存 epoch 秒【方案】；`observed_at ≤ now` 由组装时取当前 `CLOCK_REALTIME` 保证【方案】。
+- 下游占位时间戳（2026-12-17 用户定夺）：本阶段无下游测量，`downstream` 为 8 条
+  `occupancy=null` 占位，其 `observed_at` 取**组装时刻**（与顶层一致）；接入真实下游
+  测量后再改用该测量帧的 80ms 槽值【方案】。
 
 ## 7. BPU 推理结构（结论 + 方案）
 
