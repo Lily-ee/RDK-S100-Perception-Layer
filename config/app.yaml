@@ -41,14 +41,17 @@ shm:
   name: /zhenguan_visual_frames   # POSIX shm 对象名（必须以 / 开头）
   slots_per_stream: 8             # 每路环形槽数（丢旧取新背压）
 
-# 模型（.hbm 由用户后续手动放入，此处占位）
+# 模型（.hbm 已在 models/，路径被 .gitignore 忽略、板端已存在）
 model:
-  path: models/TODO_yolov11n.hbm   # 待放入 .hbm 后改为实际文件名
+  path: models/ftbdd_960_bigcal_nash_e_960x960_nv12.hbm
   input_w: 960
   input_h: 960
-  classes: TODO                    # 待 .hbm 确定后填入实际类别与索引
-  score_thres: 0.25
-  nms_thres: 0.45
+  classes: [0, 1, 2]              # 类别索引：0=car 1=bus 2=van（FT-BDD 3 类）
+  class_names: {0: car, 1: bus, 2: van}
+  score_thres: 0.35               # 模型说明推荐 conf=0.35
+  nms_thres: 0.40                 # 模型说明推荐 iou=0.40
+  agnostic_nms: true
+  max_det: 300
 
 # 跟踪
 tracker:
