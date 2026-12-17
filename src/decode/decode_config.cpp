@@ -15,6 +15,33 @@ std::string Trim(const std::string& s) {
   return s.substr(a, b - a);
 }
 
+// Strips a trailing '#' comment from a YAML line, but only when the '#'
+// is outside quoted strings (so a '#' inside "..." / '...' is preserved).
+std::string StripComment(const std::string& line) {
+  bool in_single = false;
+  bool in_double = false;
+  bool escaped = false;
+  for (size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (in_double && c == '\\') {
+      escaped = true;
+      continue;
+    }
+    if (c == '\'' && !in_double) in_single = !in_single;
+    else if (c == '"' && !in_single) in_double = !in_double;
+    else if (c == '#' && !in_single && !in_double) {
+      // A comment starts at '#' (YAML also requires it to be preceded by
+      // whitespace or line start; accept either).
+      return line.substr(0, i);
+    }
+  }
+  return line;
+}
+
 // Extracts the value of `key:` from a flow-style map body `{...}`.
 // Handles quoted and unquoted values; returns false if not present.
 bool Field(const std::string& body, const std::string& key, std::string* out) {
@@ -62,9 +89,7 @@ bool LoadStreamConfigs(const std::string& yaml_path,
   std::string line;
   bool in_streams = false;
   while (std::getline(f, line)) {
-    // Strip comments outside quotes (simple: '#' starts a comment).
-    const size_t hash = line.find('#');
-    if (hash != std::string::npos) line = line.substr(0, hash);
+    line = StripComment(line);
     const std::string t = Trim(line);
     if (t == "streams:") {
       in_streams = true;
@@ -74,10 +99,8 @@ bool LoadStreamConfigs(const std::string& yaml_path,
       if (!t.empty() && t[0] != '-' &&
           t.find(':') != std::string::npos && t[0] != '{') {
         // A new top-level key ends the streams list.
-        if (line.find("  ") == 0 || t.rfind("-", 0) != 0) {
-          in_streams = false;
-          continue;
-        }
+        in_streams = false;
+        continue;
       }
       if (t.rfind("-", 0) != 0) continue;  // only "- {...}" items
       const size_t lb = t.find('{');
@@ -103,6 +126,144 @@ bool LoadStreamConfigs(const std::string& yaml_path,
   }
   if (out->empty()) {
     if (error) *error = "no streams found in " + yaml_path;
+    return false;
+  }
+  return true;
+}
+
+bool LoadVideoOptions(const std::string& yaml_path, VideoOptions* out,
+                      std::string* error) {
+  if (out == nullptr) return false;
+  std::ifstream g(yaml_path);
+  if (!g) {
+    if (error) *error = "cannot open " + yaml_path;
+    return false;
+  }
+  bool in_video = false;
+  std::string line;
+  while (std::getline(g, line)) {
+    line = StripComment(line);
+    if (line.empty()) continue;
+    if (line[0] != ' ' && line[0] != '\t') {
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      in_video = (Trim(line.substr(0, colon)) == "video");
+      continue;
+    }
+    if (!in_video) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    const std::string key = Trim(line.substr(0, colon));
+    std::string val = Trim(line.substr(colon + 1));
+    if (!val.empty() && (val[0] == '"' || val[0] == '\'')) {
+      const char q = val[0];
+      const size_t endq = val.find(q, 1);
+      if (endq != std::string::npos) val = val.substr(1, endq - 1);
+    }
+    if (key == "transport" && !val.empty()) {
+      if (val != "tcp" && val != "udp") {
+        if (error) *error = "video.transport must be tcp|udp, got " + val;
+        return false;
+      }
+      out->transport = val;
+    } else if (key == "rtsp_timeout_ms" && !val.empty()) {
+      long v = std::strtol(val.c_str(), nullptr, 10);
+      if (v <= 0) {
+        if (error) *error = "video.rtsp_timeout_ms must be > 0";
+        return false;
+      }
+      out->timeout_ms = static_cast<int>(v);
+    } else if (key == "reconnect_ms" && !val.empty()) {
+      long v = std::strtol(val.c_str(), nullptr, 10);
+      if (v < 0) {
+        if (error) *error = "video.reconnect_ms must be >= 0";
+        return false;
+      }
+      out->reconnect_ms = static_cast<int>(v);
+    } else if (key == "max_reconnects" && !val.empty()) {
+      long v = std::strtol(val.c_str(), nullptr, 10);
+      if (v < 0) {
+        if (error) *error = "video.max_reconnects must be >= 0";
+        return false;
+      }
+      out->max_reconnects = static_cast<int>(v);
+    }
+  }
+  return true;
+}
+
+bool LoadTimeOptions(const std::string& yaml_path, TimeOptions* out,
+                     std::string* error) {
+  if (out == nullptr) return false;
+  std::ifstream g(yaml_path);
+  if (!g) {
+    if (error) *error = "cannot open " + yaml_path;
+    return false;
+  }
+  bool in_time = false;
+  std::string line;
+  while (std::getline(g, line)) {
+    line = StripComment(line);
+    if (line.empty()) continue;
+    if (line[0] != ' ' && line[0] != '\t') {
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      in_time = (Trim(line.substr(0, colon)) == "time");
+      continue;
+    }
+    if (!in_time) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    const std::string key = Trim(line.substr(0, colon));
+    std::string val = Trim(line.substr(colon + 1));
+    if (!val.empty() && (val[0] == '"' || val[0] == '\'')) {
+      const char q = val[0];
+      const size_t endq = val.find(q, 1);
+      if (endq != std::string::npos) val = val.substr(1, endq - 1);
+    }
+    if (key == "capture_source" && !val.empty()) {
+      if (val != "sei" && val != "rtcp_sr" && val != "decode_time") {
+        if (error) *error = "time.capture_source must be sei|rtcp_sr|decode_time, got " + val;
+        return false;
+      }
+      out->capture_source = val;
+    } else if (key == "slot_ms" && !val.empty()) {
+      long v = std::strtol(val.c_str(), nullptr, 10);
+      if (v <= 0) {
+        if (error) *error = "time.slot_ms must be > 0";
+        return false;
+      }
+      out->slot_ms = static_cast<int>(v);
+    }
+  }
+  return true;
+}
+
+bool ValidateStreamConfig(const StreamConfig& sc, std::string* error) {
+  if (sc.name.empty()) {
+    if (error) *error = "stream " + std::to_string(sc.id) + ": name is empty";
+    return false;
+  }
+  if (sc.type != "file" && sc.type != "rtsp") {
+    if (error) *error = "stream " + sc.name + ": invalid type '" + sc.type +
+                        "' (must be file|rtsp)";
+    return false;
+  }
+  const bool is_rtsp_url = sc.src.rfind("rtsp://", 0) == 0 ||
+                           sc.src.rfind("rtsps://", 0) == 0;
+  if (sc.type == "file" && is_rtsp_url) {
+    if (error) *error = "stream " + sc.name +
+                        ": type=file but src is an rtsp URL (" + sc.src + ")";
+    return false;
+  }
+  if (sc.type == "rtsp" && !is_rtsp_url) {
+    if (error) *error = "stream " + sc.name +
+                        ": type=rtsp but src is not an rtsp:// URL (" +
+                        sc.src + ")";
+    return false;
+  }
+  if (sc.width <= 0 || sc.height <= 0) {
+    if (error) *error = "stream " + sc.name + ": invalid w/h";
     return false;
   }
   return true;

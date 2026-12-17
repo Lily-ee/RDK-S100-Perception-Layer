@@ -23,12 +23,18 @@ time:
 
 # 视频源（Phase 1 用 MP4 回放，未来换 RTSP/TCP）
 video:
-  transport: tcp
+  transport: tcp              # RTSP 传输：tcp | udp（同时用于 file 输入预留）
+  rtsp_timeout_ms: 3000       # RTSP 套接字超时（毫秒）
+  reconnect_ms: 1000          # RTSP 断线重连间隔（毫秒）
+  max_reconnects: 5           # 每次失败最大重连次数（0 = 无限）
   streams:
     - {id: 0, name: camera_north, dir: north, type: file, src: "video/20260914/north0914.mp4", fps: 12.5, w: 4096, h: 2160}
     - {id: 1, name: camera_east,  dir: east,  type: file, src: "video/20260914/east0914.mp4",  fps: 12.5, w: 4096, h: 2160}
     - {id: 2, name: camera_south, dir: south, type: file, src: "video/20260914/south0914.mp4", fps: 12.5, w: 4096, h: 2160}
     - {id: 3, name: camera_west,  dir: west,  type: file, src: "video/20260914/west0914.mp4",  fps: 12.5, w: 4096, h: 2160}  # west 实测 12.43 按 12.5 对齐
+  # RTSP 预留示例（现场部署时把 type 改为 rtsp、src 改为相机 RTSP URL；w/h 必须与
+  # 实拍视频真实分辨率一致，代码会按 src.width()/height() 校验）：
+  #   - {id: 0, name: camera_north, dir: north, type: rtsp, src: "rtsp://<cam_ip>:554/stream", fps: 12.5, w: 4096, h: 2160}
 
 # 模型（.hbm 由用户后续手动放入，此处占位）
 model:

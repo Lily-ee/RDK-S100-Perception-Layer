@@ -23,6 +23,7 @@ OBJDIR := build
 OBJS := $(OBJDIR)/hb_vdec.o \
         $(OBJDIR)/hb_vps.o \
         $(OBJDIR)/letterbox.o \
+        $(OBJDIR)/sei_time.o \
         $(OBJDIR)/stream_source.o \
         $(OBJDIR)/decode_config.o \
         $(OBJDIR)/frame_sink.o \

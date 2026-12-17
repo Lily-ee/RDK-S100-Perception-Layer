@@ -1,7 +1,9 @@
 #include "src/decode/stream_source.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -95,11 +97,47 @@ bool AvccToAnnexB(const uint8_t* data, int size, int nalu_len_size,
 }  // namespace
 
 bool StreamSource::Open(const std::string& path) {
+  return OpenInput(path, false);
+}
+
+bool StreamSource::OpenRtsp(const std::string& url,
+                            const std::string& transport, int timeout_ms,
+                            int reconnect_ms, int max_reconnects) {
+  rtsp_url_ = url;
+  rtsp_transport_ = (transport == "udp") ? "udp" : "tcp";
+  rtsp_timeout_ms_ = timeout_ms;
+  rtsp_reconnect_ms_ = reconnect_ms;
+  rtsp_max_reconnects_ = max_reconnects;
+  rtsp_reconnects_ = 0;
+  is_rtsp_ = true;
+  return OpenInput(url, true);
+}
+
+bool StreamSource::OpenInput(const std::string& path, bool is_rtsp) {
   Close();
-  // Try the container demuxer first; fall back to raw AnnexB if avformat
-  // cannot open it or finds no video stream.
+  is_rtsp_ = is_rtsp;
+  if (is_rtsp) {
+    // Required before using network protocols with libavformat.
+    static bool network_inited = false;
+    if (!network_inited) {
+      avformat_network_init();
+      network_inited = true;
+    }
+  }
   AVFormatContext* fmt = nullptr;
-  int ret = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
+  AVDictionary* opts = nullptr;
+  if (is_rtsp) {
+    av_dict_set(&opts, "rtsp_transport", rtsp_transport_.c_str(), 0);
+    // stimeout is in microseconds (socket timeout while reading).
+    char tmo[32];
+    std::snprintf(tmo, sizeof(tmo), "%d", rtsp_timeout_ms_ * 1000);
+    av_dict_set(&opts, "stimeout", tmo, 0);
+    // Keep the input buffer modest and avoid reorder queue stalls.
+    av_dict_set(&opts, "max_delay", "500000", 0);
+  }
+  int ret = avformat_open_input(&fmt, path.c_str(), nullptr,
+                                opts ? &opts : nullptr);
+  av_dict_free(&opts);
   if (ret >= 0) {
     ret = avformat_find_stream_info(fmt, nullptr);
     if (ret >= 0) {
@@ -131,6 +169,7 @@ bool StreamSource::Open(const std::string& path) {
         height_ = par->height;
         annexb_ = false;
         passthrough_ = !is_avcc;
+        checked_first_packet_ = false;
         pkt_ = av_packet_alloc();
         if (pkt_ == nullptr) {
           error_ = "av_packet_alloc failed";
@@ -142,12 +181,12 @@ bool StreamSource::Open(const std::string& path) {
     }
     avformat_close_input(&fmt);
   }
-  // Raw AnnexB elementary stream.
-  if (!OpenAnnexB(path)) {
-    if (error_.empty()) error_ = "cannot open " + path;
-    return false;
+  // Raw AnnexB elementary stream (local files only).
+  if (!is_rtsp && OpenAnnexB(path)) {
+    return true;
   }
-  return true;
+  if (error_.empty()) error_ = "cannot open " + path;
+  return false;
 }
 
 void StreamSource::Close() {
@@ -171,6 +210,37 @@ void StreamSource::Close() {
   checked_first_packet_ = false;
   width_ = 0;
   height_ = 0;
+  is_rtsp_ = false;
+}
+
+bool StreamSource::ReconnectRtsp() {
+  if (!is_rtsp_) return false;
+  if (rtsp_max_reconnects_ > 0 && rtsp_reconnects_ >= rtsp_max_reconnects_) {
+    return false;
+  }
+  ++rtsp_reconnects_;
+  std::fprintf(stderr, "[StreamSource] rtsp reconnect %d\n", rtsp_reconnects_);
+  if (rtsp_reconnect_ms_ > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(rtsp_reconnect_ms_));
+  }
+  // Drop only the avformat context; reset stream state so the new connection
+  // re-reads codec parameters.
+  if (pkt_ != nullptr) {
+    AVPacket* p = static_cast<AVPacket*>(pkt_);
+    av_packet_unref(p);
+  }
+  if (fmt_ctx_ != nullptr) {
+    AVFormatContext* f = static_cast<AVFormatContext*>(fmt_ctx_);
+    avformat_close_input(&f);
+    fmt_ctx_ = nullptr;
+  }
+  video_stream_ = -1;
+  extradata_.clear();
+  passthrough_ = false;
+  checked_first_packet_ = false;
+  is_rtsp_ = true;
+  error_.clear();
+  return OpenInput(rtsp_url_, true);
 }
 
 bool StreamSource::OpenAnnexB(const std::string& path) {
@@ -234,7 +304,6 @@ int StreamSource::NextAnnexB(std::vector<uint8_t>* buf, double* pts) {
   // no PTS, so pts is -1.
   if (pos_ >= data_.size()) return 0;
   const size_t start = pos_;
-  // Locate the first start code at or after pos_ (tolerates leading junk).
   size_t first_sc = FindStartCode(data_, pos_);
   if (first_sc == std::string::npos) {
     pos_ = data_.size();
@@ -259,7 +328,6 @@ int StreamSource::NextAnnexB(std::vector<uint8_t>* buf, double* pts) {
       break;
     }
     if (is_vcl) seen_vcl = true;
-    // Advance to the next start code strictly after this NAL's header.
     const size_t next_sc = FindStartCode(data_, nal_start + 1);
     if (next_sc == std::string::npos) {
       end = data_.size();
@@ -281,7 +349,9 @@ int StreamSource::NextContainer(std::vector<uint8_t>* buf, double* pts) {
     int ret = av_read_frame(static_cast<AVFormatContext*>(fmt_ctx_), pkt);
     if (ret == AVERROR_EOF) return 0;
     if (ret < 0) {
-      error_ = "av_read_frame failed";
+      char errbuf[128] = {0};
+      av_strerror(ret, errbuf, sizeof(errbuf));
+      error_ = std::string("av_read_frame failed: ") + errbuf;
       return -1;
     }
     if (pkt->stream_index != video_stream_) {
@@ -294,9 +364,6 @@ int StreamSource::NextContainer(std::vector<uint8_t>* buf, double* pts) {
       buf->insert(buf->end(), pkt->data, pkt->data + pkt->size);
       checked_first_packet_ = true;
     } else if (passthrough_ && !checked_first_packet_) {
-      // The stream was classified as AnnexB passthrough, but the first packet
-      // has no start code: it is actually length-prefixed. Fail loudly rather
-      // than feeding malformed data.
       error_ = "container stream classified AnnexB but first packet has no "
                "start code";
       av_packet_unref(pkt);
@@ -307,7 +374,8 @@ int StreamSource::NextContainer(std::vector<uint8_t>* buf, double* pts) {
       if (fmt_ctx_ != nullptr) {
         AVFormatContext* f = static_cast<AVFormatContext*>(fmt_ctx_);
         if (f->streams[video_stream_]->codecpar->extradata_size >= 5) {
-          nalu_len_size = (f->streams[video_stream_]->codecpar->extradata[4] & 3) + 1;
+          nalu_len_size =
+              (f->streams[video_stream_]->codecpar->extradata[4] & 3) + 1;
         }
       }
       if (!AvccToAnnexB(pkt->data, pkt->size, nalu_len_size, buf)) {
@@ -327,12 +395,12 @@ int StreamSource::NextContainer(std::vector<uint8_t>* buf, double* pts) {
     }
     if (pts != nullptr) {
       int64_t ts = pkt->pts;
-      *pts = (ts == AV_NOPTS_VALUE) ? -1.0
-                                    : static_cast<double>(ts) *
-                                          av_q2d(
-                                              static_cast<AVFormatContext*>(fmt_ctx_)
-                                                  ->streams[video_stream_]
-                                                  ->time_base);
+      *pts = (ts == AV_NOPTS_VALUE)
+                 ? -1.0
+                 : static_cast<double>(ts) *
+                       av_q2d(static_cast<AVFormatContext*>(fmt_ctx_)
+                                  ->streams[video_stream_]
+                                  ->time_base);
     }
     av_packet_unref(pkt);
     return 1;
@@ -342,5 +410,15 @@ int StreamSource::NextContainer(std::vector<uint8_t>* buf, double* pts) {
 int StreamSource::Next(std::vector<uint8_t>* buf, double* pts) {
   if (annexb_) return NextAnnexB(buf, pts);
   if (fmt_ctx_ == nullptr) return 0;
-  return NextContainer(buf, pts);
+  int n = NextContainer(buf, pts);
+  if (n < 0 && is_rtsp_) {
+    // For RTSP input, a read error is often a dropped connection: try to
+    // reconnect and continue instead of ending the stream.
+    while (ReconnectRtsp()) {
+      n = NextContainer(buf, pts);
+      if (n >= 0) break;
+    }
+  }
+  if (n >= 0) rtsp_reconnects_ = 0;
+  return n;
 }

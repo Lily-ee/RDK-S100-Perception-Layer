@@ -1,26 +1,32 @@
 // ZhengYuan_Visual 解码侧入口：4 路视频源 → VPU 硬件解码 → VPS 硬件缩放
-// → letterbox 补边 → FrameMeta → 输出。
+// → letterbox 补边 → FrameMeta（打时间戳）→ 输出。
 //
 // 用法：
 //   vdec --config config/app.yaml [--frames N] [--keep N] [--out-dir DIR]
-//        [--stream ID] [--scaled] [--help]
+//        [--stream ID] [--help]
 //
 //   --config   主配置（读取 video.streams 的 4 路源）
 //   --frames   每路最多解码的包数（未指定 = 全部）
-//   --keep     每路把前 N 帧的 4K NV12 写入文件（未指定 = 不写）
-//   --out-dir  NV12 输出目录（默认 output/decode）
+//   --keep     每路把前 N 帧的 4K NV12 写入文件（未指定 = 不写；调试用）
+//   --out-dir  输出目录（默认 output/decode）
 //   --stream   只解码指定 id 的一路（调试用）
-//   --scaled   每路把前 N 帧的 letterbox 960x960 NV12 写到 out-dir/<name>_960.nv12
-//              并把 FrameMeta 写到 out-dir/<name>_meta.jsonl
 //
-// 架构（architecture.md §5/§6）：
-//   CPU1..4 各一个解码线程；每线程：StreamSource → HbVdec(VPU 硬解 4K) →
+// 默认流程（打时间戳并入默认流程，无开关）：
+//   CPU1..4 各一个解码线程（按流序号 0..3 绑 CPU1..4）；每线程：
+//   StreamSource(file/rtsp) → HbVdec(VPU 硬解 4K) →
 //   HbVps(VPS PYM 全幅缩放 → 960x506) → letterbox 补边 → 960x960 NV12 +
-//   FrameMeta{stream_id, seq, ts_capture, observed_at}。
+//   FrameMeta{stream_id, seq, buf_id, ts_capture, observed_at}。
+//   每路输出：<out-dir>/<name>_960.nv12 与 <out-dir>/<name>_meta.jsonl。
+//
+// 时间戳：capture_source=sei 时从 SEI 取采集时刻（找不到时回退到
+// CLOCK_REALTIME 并打印警告）；capture_source=decode_time 时用帧回调时刻
+// 的 CLOCK_REALTIME。observed_at=floor(ts_capture/slot)*slot（slot 由
+// config time.slot_ms 指定，默认 80ms）。
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <pthread.h>
 #include <sched.h>
@@ -34,20 +40,19 @@
 #include "src/decode/frame_meta.h"
 #include "src/decode/frame_sink.h"
 #include "src/decode/letterbox.h"
+#include "src/decode/sei_time.h"
 #include "src/decode/stream_source.h"
 
 namespace {
 
-constexpr int kCanvas = 960;      // model input canvas (app.yaml model 960x960)
-constexpr double kSlotSeconds = 0.08;  // 80 ms time slot (app.yaml time.slot_ms=80)
+constexpr int kCanvas = 960;  // model input canvas (app.yaml model 960x960)
 
 struct Options {
   std::string config = "config/app.yaml";
   int frames = -1;        // -1 = all
-  int keep = -1;          // -1 = no file written; 0 = all frames; N = first N
+  int keep = -1;          // -1 = no raw 4K file written; 0 = all; N = first N
   std::string out_dir = "output/decode";
   int stream = -1;        // -1 = all streams
-  bool scaled = false;    // write letterbox 960x960 + FrameMeta
 };
 
 struct StreamResult {
@@ -56,8 +61,8 @@ struct StreamResult {
   bool ok = false;
   int packets_read = 0;
   uint64_t frames_decoded = 0;
-  uint64_t frames_written = 0;
-  uint64_t frames_scaled = 0;
+  uint64_t frames_written = 0;   // 4K raw (--keep)
+  uint64_t frames_scaled = 0;    // 960x960 letterbox
   double wall_s = 0.0;
   std::string error;
 };
@@ -65,13 +70,13 @@ struct StreamResult {
 void PrintUsage(const char* prog) {
   std::printf(
       "Usage: %s [--config FILE] [--frames N] [--keep N] [--out-dir DIR]\n"
-      "          [--stream ID] [--scaled] [--help]\n"
+      "          [--stream ID] [--help]\n"
       "  --frames N   max packets per stream (default: all)\n"
-      "  --keep N     write first N 4K NV12 frames per stream; 0 = all frames;\n"
-      "               default: do not write files\n"
+      "  --keep N     write first N 4K NV12 frames per stream (debug only);\n"
+      "               default: do not write 4K files\n"
       "  --out-dir    output directory (default output/decode)\n"
       "  --stream ID  decode only this stream id\n"
-      "  --scaled     write letterbox 960x960 NV12 + FrameMeta JSONL\n",
+      "Default flow always writes 960x960 NV12 + FrameMeta (no switch).\n",
       prog);
 }
 
@@ -127,8 +132,6 @@ bool ParseArgs(int argc, char** argv, Options* o) {
         std::fprintf(stderr, "invalid --stream: %s\n", v);
         return false;
       }
-    } else if (a == "--scaled") {
-      o->scaled = true;
     } else {
       std::fprintf(stderr, "unknown option: %s\n", a.c_str());
       PrintUsage(argv[0]);
@@ -147,35 +150,63 @@ bool PinThreadToCpu(int cpu) {
   return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 
-StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
+double NowRealtimeSeconds() {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
+                    const TimeOptions& topt, const Options& opt) {
   StreamResult r;
   r.id = sc.id;
   r.name = sc.name;
   const auto t0 = std::chrono::steady_clock::now();
 
-  // Architecture §5: stream i -> CPU1..4 (4 decode threads).
-  if (!PinThreadToCpu(1 + sc.id)) {
-    std::fprintf(stderr, "[stream %d] pin to cpu%d failed\n", sc.id, 1 + sc.id);
+  // Architecture §5: 4 decode threads -> CPU1..4, by stream sequence index
+  // (not by stream id).
+  if (!PinThreadToCpu(cpu)) {
+    std::fprintf(stderr, "[stream %d] pin to cpu%d failed\n", sc.id, cpu);
   }
 
   StreamSource src;
-  if (!src.Open(sc.src)) {
+  bool opened = false;
+  if (sc.type == "rtsp") {
+    opened = src.OpenRtsp(sc.src, vopt.transport, vopt.timeout_ms,
+                          vopt.reconnect_ms, vopt.max_reconnects);
+  } else {
+    opened = src.Open(sc.src);
+  }
+  if (!opened) {
     r.error = "open source failed: " + src.error();
     return r;
   }
-  std::printf("[stream %d %s] source: %dx%d %s\n", sc.id, sc.name.c_str(),
-              src.width(), src.height(),
-              src.is_annexb() ? "annexb" : "container");
+  // Use the actual stream size as the truth. Config w/h must match.
+  const int src_w = src.width();
+  const int src_h = src.height();
+  std::printf("[stream %d %s] source: %dx%d %s (%s)\n", sc.id,
+              sc.name.c_str(), src_w, src_h,
+              src.is_annexb() ? "annexb" : (src.is_rtsp() ? "rtsp" : "container"),
+              sc.type.c_str());
+  if (src_w <= 0 || src_h <= 0) {
+    r.error = "stream has no valid video size";
+    return r;
+  }
+  if (src_w != sc.width || src_h != sc.height) {
+    r.error = "config w/h (" + std::to_string(sc.width) + "x" +
+              std::to_string(sc.height) + ") != actual source (" +
+              std::to_string(src_w) + "x" + std::to_string(src_h) + ")";
+    return r;
+  }
 
   HbVdec dec;
-  if (!dec.Open(HbVdec::Codec::kH264, sc.width, sc.height)) {
+  if (!dec.Open(HbVdec::Codec::kH264, src_w, src_h)) {
     r.error = "decoder open failed";
     return r;
   }
 
-  // Letterbox geometry for this source frame size.
   LetterboxParams lb;
-  if (!MakeLetterboxParams(sc.width, sc.height, kCanvas, &lb)) {
+  if (!MakeLetterboxParams(src_w, src_h, kCanvas, &lb)) {
     r.error = "letterbox params failed";
     dec.Close();
     return r;
@@ -188,7 +219,6 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
   Nv12FileSink scaled_sink;
   FILE* meta_file = nullptr;
   const bool want_write = (opt.keep >= 0);
-  const bool want_write_scaled = (opt.scaled);
   const std::string out_path = opt.out_dir + "/" + sc.name + ".nv12";
   const std::string scaled_path = opt.out_dir + "/" + sc.name + "_960.nv12";
   const std::string meta_path = opt.out_dir + "/" + sc.name + "_meta.jsonl";
@@ -197,25 +227,27 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
     dec.Close();
     return r;
   }
-  if (want_write_scaled) {
-    if (!vps.Open(sc.width, sc.height, scaled_w, scaled_h)) {
-      r.error = "vps open failed";
-      dec.Close();
-      return r;
-    }
-    if (!scaled_sink.Open(scaled_path)) {
-      r.error = "cannot open scaled output: " + scaled_path;
-      vps.Close();
-      dec.Close();
-      return r;
-    }
-    meta_file = std::fopen(meta_path.c_str(), "w");
-    if (meta_file == nullptr) {
-      r.error = "cannot open meta file: " + meta_path;
-      vps.Close();
-      dec.Close();
-      return r;
-    }
+  if (!vps.Open(src_w, src_h, scaled_w, scaled_h)) {
+    r.error = "vps open failed";
+    if (want_write) sink.Close();
+    dec.Close();
+    return r;
+  }
+  if (!scaled_sink.Open(scaled_path)) {
+    r.error = "cannot open scaled output: " + scaled_path;
+    vps.Close();
+    if (want_write) sink.Close();
+    dec.Close();
+    return r;
+  }
+  meta_file = std::fopen(meta_path.c_str(), "w");
+  if (meta_file == nullptr) {
+    r.error = "cannot open meta file: " + meta_path;
+    scaled_sink.Close();
+    vps.Close();
+    if (want_write) sink.Close();
+    dec.Close();
+    return r;
   }
 
   // 960x960 letterbox canvas buffers (Y: 960*960, UV: 480*480*2).
@@ -231,6 +263,11 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
   bool write_failed = false;
   const uint64_t keep_limit =
       (opt.keep > 0) ? static_cast<uint64_t>(opt.keep) : 0;  // 0 = unlimited
+  // Capture time per fed packet (FIFO): SEI time when available, else NaN so
+  // the frame callback falls back to decode time.
+  std::deque<double> pkt_capture;
+  bool warned_no_sei = false;
+  const double slot = static_cast<double>(topt.slot_ms) / 1000.0;
 
   // VPS result callback: compose the letterbox canvas and write it.
   vps.SetOutCallback([&](const uint8_t* y, const uint8_t* uv, int /*w*/, int /*h*/,
@@ -258,30 +295,43 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
         ++written;
       }
     }
-    if (want_write_scaled) {
-      // Timestamp: CLOCK_REALTIME at frame receipt (approved for MP4 replay).
-      struct timespec ts;
-      clock_gettime(CLOCK_REALTIME, &ts);
-      const double ts_capture = ts.tv_sec + ts.tv_nsec / 1e9;
-      const double observed_at = QuantizeToSlot(ts_capture, kSlotSeconds);
-      if (!vps.Scale(y, uv, w, h, stride, vstride)) {
-        write_failed = true;
-        return;
+    // Capture time: SEI time assigned to this packet; else decode time.
+    double ts_capture;
+    if (!pkt_capture.empty()) {
+      ts_capture = pkt_capture.front();
+      pkt_capture.pop_front();
+    } else {
+      ts_capture = -1.0;
+    }
+    if (ts_capture <= 0.0) {
+      if (topt.capture_source == "sei" && !warned_no_sei) {
+        warned_no_sei = true;
+        std::fprintf(stderr,
+                     "[stream %d %s] warning: capture_source=sei but no SEI "
+                     "capture time found in the stream; falling back to "
+                     "decode_time (CLOCK_REALTIME)\n",
+                     sc.id, sc.name.c_str());
       }
-      FrameMeta m;
-      m.stream_id = static_cast<uint32_t>(sc.id);
-      m.seq = seq++;
-      m.buf_id = 0;
-      m.ts_capture = ts_capture;
-      m.observed_at = observed_at;
-      if (std::fprintf(meta_file,
-                       "{\"stream_id\":%u,\"seq\":%u,\"buf_id\":%u,"
-                       "\"ts_capture\":%.6f,\"observed_at\":%.6f}\n",
-                       m.stream_id, m.seq, m.buf_id, m.ts_capture,
-                       m.observed_at) < 0) {
-        write_failed = true;
-        return;
-      }
+      ts_capture = NowRealtimeSeconds();
+    }
+    const double observed_at = QuantizeToSlot(ts_capture, slot);
+    if (!vps.Scale(y, uv, w, h, stride, vstride)) {
+      write_failed = true;
+      return;
+    }
+    FrameMeta m;
+    m.stream_id = static_cast<uint32_t>(sc.id);
+    m.seq = seq++;
+    m.buf_id = 0;
+    m.ts_capture = ts_capture;
+    m.observed_at = observed_at;
+    if (std::fprintf(meta_file,
+                     "{\"stream_id\":%u,\"seq\":%u,\"buf_id\":%u,"
+                     "\"ts_capture\":%.6f,\"observed_at\":%.6f}\n",
+                     m.stream_id, m.seq, m.buf_id, m.ts_capture,
+                     m.observed_at) < 0) {
+      write_failed = true;
+      return;
     }
   });
 
@@ -295,6 +345,13 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
       break;
     }
     ++packets;
+    // Capture time for this access unit: SEI (when configured) or NaN.
+    double sei_ts = -1.0;
+    if (topt.capture_source == "sei" && !packet.empty()) {
+      double t = 0.0;
+      if (ParseSeiCaptureTime(packet.data(), packet.size(), &t)) sei_ts = t;
+    }
+    pkt_capture.push_back(sei_ts);
     while (true) {
       HbVdec::FeedResult fr = dec.Feed(
           packet.data(), static_cast<uint32_t>(packet.size()),
@@ -343,11 +400,9 @@ StreamResult RunOne(const StreamConfig& sc, const Options& opt) {
   if (write_failed && r.error.empty()) r.error = "write/scale failed";
   dec.Close();
   if (want_write) sink.Close();
-  if (want_write_scaled) {
-    vps.Close();
-    scaled_sink.Close();
-    if (meta_file) std::fclose(meta_file);
-  }
+  vps.Close();
+  scaled_sink.Close();
+  if (meta_file) std::fclose(meta_file);
 
   r.packets_read = packets;
   r.frames_decoded = decoded;
@@ -371,6 +426,23 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "config error: %s\n", err.c_str());
     return 2;
   }
+  VideoOptions vopt;
+  if (!LoadVideoOptions(opt.config, &vopt, &err)) {
+    std::fprintf(stderr, "config error: %s\n", err.c_str());
+    return 2;
+  }
+  TimeOptions topt;
+  if (!LoadTimeOptions(opt.config, &topt, &err)) {
+    std::fprintf(stderr, "config error: %s\n", err.c_str());
+    return 2;
+  }
+  for (const auto& s : streams) {
+    std::string verr;
+    if (!ValidateStreamConfig(s, &verr)) {
+      std::fprintf(stderr, "config error: %s\n", verr.c_str());
+      return 2;
+    }
+  }
   std::vector<StreamConfig> selected;
   for (const auto& s : streams) {
     if (opt.stream < 0 || s.id == opt.stream) selected.push_back(s);
@@ -379,7 +451,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "no matching stream\n");
     return 2;
   }
-  if (opt.keep >= 0 || opt.scaled) {
+  {
     std::error_code ec;
     std::filesystem::create_directories(opt.out_dir, ec);
     if (ec) {
@@ -388,18 +460,17 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (opt.keep < 0 && !opt.scaled) {
-    std::fprintf(stdout,
-                 "[warn] --keep/--scaled not given: frames are decoded but "
-                 "nothing is written\n");
-  }
 
   const size_t n = selected.size();
   std::vector<StreamResult> results(n);
   std::vector<std::thread> threads;
   threads.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    threads.emplace_back([&, i]() { results[i] = RunOne(selected[i], opt); });
+    // Bind decode thread i to CPU1..4 by stream sequence index (i), not id.
+    threads.emplace_back([&, i]() {
+      results[i] = RunOne(selected[i], 1 + static_cast<int>(i), vopt, topt,
+                          opt);
+    });
   }
   for (auto& t : threads) t.join();
 
