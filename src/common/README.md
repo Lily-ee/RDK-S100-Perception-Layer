@@ -5,7 +5,8 @@
 ## frame_shm（共享内存帧池 + 每路元数据环形缓冲）
 
 - `frame_shm.h` / `frame_shm.cpp`：C++ 写端（解码侧 `src/decode/vdec` 使用）。
-- `frame_shm.py`：Python 读端（推理侧 `FrameShmReader.read_latest()`）。
+- `frame_shm.py`：Python 读端（推理侧 `FrameShmReader.read_latest()` 取最新帧、
+  `read_since()` 按 seq 顺序消费，供跟踪逐帧处理）。
 - 字节布局与 seqlock（丢旧取新背压）协议见 `frame_shm.h` 头注释；参数来自
   `config/app.yaml` 的 `shm:` 段（`name`、`slots_per_stream`）。
 - NV12 紧密打包：先 Y（frame_w×frame_h）再 UV（frame_w×frame_h/2），
@@ -25,3 +26,9 @@
 - 读端为纯 Python 普通读，无显式 acquire 屏障（aarch64 弱内存序）；写端 release
   发布 + 读端 seqlock 双读 + seq 校验 + 重试缓解。真实 RTSP 长期运行若出现偶发
   坏帧，需换带 acquire 语义的读实现（见 `frame_shm.py` 模块 docstring）。
+
+## config（Python 配置加载）
+
+- `config.py`：用 PyYAML 解析 `app.yaml`（shm / model / tracker / output / video.streams）
+  与 `lanes.yaml`（每相机 ROI），供推理/组装侧（`src/main.py`）使用；解码侧有独立的
+  C++ 解析（`src/decode/decode_config.cpp`），两者读同一份 app.yaml。

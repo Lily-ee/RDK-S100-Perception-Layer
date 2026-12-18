@@ -101,14 +101,33 @@ class FrameShmReader:
             }
         return None
 
-    def read_latest(self, stream_id: int):
-        """返回该路最新完整帧 (meta_dict, nv12_bytes)；无帧或读不到返回 None。
+    def _read_slot_windowed(self, stream_id: int, slot: int, expected_seq: int):
+        """对某槽做单窗口 seqlock 读取（读 seqlock→读 meta+像素→复读一致），并校验
+        meta.seq == expected_seq；成功返回 (meta_dict, nv12_bytes)，否则 None。"""
+        for _ in range(16):
+            off = self._slot_offset(stream_id, slot)
+            a = struct.unpack_from("<Q", self._mm, off)[0]
+            if a == 0 or (a & 1):
+                continue  # 未写过 / 正在写
+            seqlock, s_id, seq, buf_id, ts_capture, observed_at = _SLOT_HEAD.unpack_from(
+                self._mm, off
+            )
+            nv12 = self._mm[off + 48: off + 48 + self.frame_bytes]
+            if struct.unpack_from("<Q", self._mm, off)[0] != a:
+                continue  # 读像素期间被改写，重试
+            if seq != expected_seq:
+                return None  # 槽被另一帧覆盖（seq 变了）
+            return {
+                "stream_id": s_id,
+                "seq": seq,
+                "buf_id": buf_id,
+                "ts_capture": ts_capture,
+                "observed_at": observed_at,
+            }, nv12
+        return None
 
-        先轻扫本路各槽取「seq 最大且 seqlock 偶数双读稳定」的槽，再对该槽做一次
-        单窗口读取（读 seqlock→读 meta+像素→复读 seqlock 一致），并校验 meta.seq
-        仍等于轻扫到的 seq，防止「旧 meta + 新像素」错配（若把校验拆成两个阶段，
-        两次之间写端恰好完成一次完整覆盖会漏检）。
-        """
+    def read_latest(self, stream_id: int):
+        """返回该路最新完整帧 (meta_dict, nv12_bytes)；无帧或读不到返回 None。"""
         if self._mm is None:
             raise FrameShmError("not open")
         for _attempt in range(8):
@@ -121,24 +140,31 @@ class FrameShmReader:
                     best_seq = meta["seq"]
             if best_slot is None:
                 return None
-            for _ in range(16):
-                off = self._slot_offset(stream_id, best_slot)
-                a = struct.unpack_from("<Q", self._mm, off)[0]
-                if a == 0 or (a & 1):
-                    continue  # 未写过 / 正在写
-                seqlock, s_id, seq, buf_id, ts_capture, observed_at = _SLOT_HEAD.unpack_from(
-                    self._mm, off
-                )
-                nv12 = self._mm[off + 48: off + 48 + self.frame_bytes]
-                if struct.unpack_from("<Q", self._mm, off)[0] != a:
-                    continue  # 读像素期间被改写，重试
-                if seq != best_seq:
-                    break  # 槽被另一帧覆盖，重扫
-                return {
-                    "stream_id": s_id,
-                    "seq": seq,
-                    "buf_id": buf_id,
-                    "ts_capture": ts_capture,
-                    "observed_at": observed_at,
-                }, nv12
+            got = self._read_slot_windowed(stream_id, best_slot, best_seq)
+            if got is not None:
+                return got
         return None
+
+    def read_since(self, stream_id: int, last_seq: int):
+        """返回该路 seq ∈ (last_seq, latest] 且仍在环内的帧，按 seq 升序。
+
+        每项为 (meta_dict, nv12_bytes)；无新帧返回 []。跟踪需逐帧顺序消费，不能用
+        read_latest（那只取最新一帧）。已被覆盖的旧帧（超出环容量的 seq）自然读不到
+        —— 丢旧取新。
+        """
+        if self._mm is None:
+            raise FrameShmError("not open")
+        candidates = []
+        for slot in range(self.slots_per_stream):
+            meta = self._read_slot_stable(stream_id, slot)
+            if meta is not None and meta["seq"] > last_seq:
+                candidates.append((meta["seq"], slot))
+        if not candidates:
+            return []
+        candidates.sort()  # 按 seq 升序
+        out = []
+        for seq, slot in candidates:
+            got = self._read_slot_windowed(stream_id, slot, seq)
+            if got is not None:
+                out.append(got)
+        return out

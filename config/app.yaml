@@ -56,10 +56,13 @@ model:
 # 跟踪
 tracker:
   algorithm: bytetrack
-  track_thresh: 0.3        # RDK sample run.sh 用 0.3；上游 ByteTrack 默认 0.5（实现时以实测为准）
-  match_thresh: 0.8        # TODO 实现时从官方 sample 源码核对默认值
-  track_buffer: 30         # TODO 实现时核对默认值
-  global_offset: 100000000 # track_id 命名空间偏移：(index+1)*1e8
+  track_high_thresh: 0.35   # 参考实现实测调参
+  track_low_thresh: 0.1
+  new_track_thresh: 0.4
+  track_buffer: 100         # 8s × 12.5fps（参考实现 track_buffer_seconds=8）
+  match_thresh: 0.85
+  fuse_score: true
+  global_offset: 100000000  # track_id 命名空间偏移：(index+1)*1e8
 
 # 测速（Phase 1 不启用，speed_mps=null；标定值见 lanes.yaml）
 speed:
