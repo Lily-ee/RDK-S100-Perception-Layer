@@ -13,6 +13,7 @@ from __future__ import annotations
 import mmap
 import os
 import struct
+import time
 
 MAGIC = b"ZYVFRAME"
 VERSION = 1
@@ -48,9 +49,18 @@ class FrameShmReader:
     def __exit__(self, *exc):
         self.close()
 
-    def open(self) -> None:
+    def open(self, wait_s: float = 0.0) -> None:
+        """打开共享内存；wait_s > 0 时轮询等待对象出现，超时仍不存在则抛错。"""
         path = "/dev/shm/" + self.name.lstrip("/")
-        fd = os.open(path, os.O_RDONLY)
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while True:
+            try:
+                fd = os.open(path, os.O_RDONLY)
+                break
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         try:
             st = os.fstat(fd)
             self._mm = mmap.mmap(fd, st.st_size, access=mmap.ACCESS_READ)

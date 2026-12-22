@@ -71,7 +71,7 @@ def main(argv=None) -> int:
     lane_maps = [LaneMap(cfg.lanes.get(s.direction, [])) for s in cfg.streams]
 
     reader = FrameShmReader(cfg.shm_name)
-    reader.open()
+    reader.open(wait_s=1.0)  # main 先起时等待 shm 出现；超 1 秒报错
 
     last_seq = [-1] * n
     processed = 0

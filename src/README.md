@@ -251,3 +251,53 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
 
 - `src/tracker/bytetrack/` 派生自 ultralytics（**AGPL-3.0**），商用闭源分发前需处理
   （换 MIT 实现或满足 AGPL 义务）。
+---
+
+## 11. 整体数据流转流程（两步：C++ 解码 → Python 推理/组装）
+视频源(4路MP4)
+   │  (src/decode: StreamSource 解封装 → AVCC→AnnexB + SPS/PPS)
+   ▼
+VPU 硬解 4K (HbVdec, 每路一线程, 绑 CPU1..4)
+   │  ★帧回调: 取时间戳(NowRealtimeSeconds) → 80ms 槽量化
+   ▼   │    ts_capture = NowRealtimeSeconds()  (CLOCK_REALTIME)
+   │        observed_at = QuantizeToSlot(ts_capture, 80ms)
+   ▼
+VPS 硬件缩放 4096×2160 → 960×506 (HbVps PYM)
+   │
+   ▼
+letterbox 补边 → 960×960 NV12 (ComposeLetterbox, pad 127/128)
+   │
+   ▼
+★共享内存: 每路 8 槽的环形缓冲 (frame_shm)
+   │  写: seqlock + 丢旧取新 (不阻塞)
+   │  ├─ ShmHeader(64B)
+   │  ├─ 每路槽: seqlock(8) + FrameMeta{stream_id,seq,buf_id,ts_capture,observed_at}(40) + NV12(1,382,400)
+   │  └─ buf_id = seq % 8
+   ▼
+Python 读: FrameShmReader.read_since(stream_id, last_seq)
+   │  (按 seq 升序取新帧; seqlock 双读校验)
+      ★ detections[].observed_at = meta["observed_at"] (80ms 槽)
+   ▼
+YOLO11 BPU 推理 (hbm_runtime.run)
+   │  输入 960×960 NV12 双平面
+   │  输出 [1,7,18900] INT16 → 反量化 → cxcywh→xyxy → conf≥0.35 → NMS(iou 0.40)
+   │  → 反算回 4096×2160 原图坐标
+   ▼
+ByteTrack 跟踪 (每路独立实例)
+   │  track_id = 局部 id + (i+1)*1e8  → 全局唯一
+   ▼
+车道映射 (每路独立 LaneMap)
+   │  anchor_point(框底边中点) → cv2.pointPolygonTest → 8 个规范 lane_id
+   ▼
+组装 PerceptionFrame (assemble)
+   │  detections: track_id/lane_id/observed_at/speed_mps(null)/confidence
+   │   detections[].observed_at = 帧槽值 (解码侧打)
+   │   顶层 observed_at = time.time()  (组装时刻)
+   │   downstream: 8 条占位 null(otherwise null)
+   ▼
+原子写 (atomic_write_json): tmp + fsync + os.replace
+   ▼
+/var/run/traffic-control/perception.json  ← 决策层读取
+
+
+注意：当前 capture_source: decode_time，所以 ts_capture 是“解码这一帧那一刻的墙钟”，不是相机真正的采集时刻（MP4 的 SEI 不含时间，交接文档已记录）
