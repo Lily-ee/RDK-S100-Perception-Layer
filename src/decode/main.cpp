@@ -353,6 +353,14 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
   });
 
   int packets = 0;
+  // File-source real-time pacing (MP4 mimics RTSP): feed packets at the source
+  // PTS cadence (12.5 fps -> 80 ms/frame) so the shared-memory ring is never
+  // flooded and observed_at (decode_time) keeps real video spacing. RTSP
+  // sources already arrive in real time; no extra pacing there.
+  const bool pace = (sc.type != "rtsp");
+  bool pace_init = false;
+  double pace_pts0 = 0.0;
+  const auto pace_wall0 = std::chrono::steady_clock::now();
   for (;;) {
     if (opt.frames >= 0 && packets >= opt.frames) break;
     const int n = src.Next(&packet, &pts);
@@ -362,6 +370,19 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
       break;
     }
     ++packets;
+    if (pace && pts >= 0.0) {
+      if (!pace_init) {
+        pace_init = true;
+        pace_pts0 = pts;
+      }
+      const double target_s = pts - pace_pts0;
+      const auto target = pace_wall0 +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(target_s));
+      // Sleep until the source-PTS instant; if the decoder is behind (target
+      // already passed) this returns immediately (never blocks).
+      std::this_thread::sleep_until(target);
+    }
     // Capture time for this access unit: SEI (when configured) or NaN.
     double sei_ts = -1.0;
     if (topt.capture_source == "sei" && !packet.empty()) {
