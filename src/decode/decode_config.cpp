@@ -234,6 +234,13 @@ bool LoadTimeOptions(const std::string& yaml_path, TimeOptions* out,
         return false;
       }
       out->slot_ms = static_cast<int>(v);
+    } else if (key == "video_start_epoch" && !val.empty()) {
+      double v = std::strtod(val.c_str(), nullptr);
+      if (!(v > 0.0)) {
+        if (error) *error = "time.video_start_epoch must be > 0";
+        return false;
+      }
+      out->video_start_epoch = v;
     }
   }
   return true;

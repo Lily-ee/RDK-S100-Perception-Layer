@@ -18,6 +18,14 @@ time:
   clock: realtime          # CLOCK_REALTIME（NTP），epoch 秒
   capture_source: decode_time  # 采集时刻来源：sei | rtcp_sr | decode_time（当前 MP4 无时间 SEI，用 decode_time）
   slot_ms: 80              # 时间槽（4K@12.5），同槽同 observed_at
+  # file 源使用：ts_capture = video_start_epoch + 源 PTS（把视频时间映射回 NTP epoch）。
+  # 1789342800 = 2026-09-14 07:40:00 CST（+08:00）= 视频 creation_time 2026-09-13T23:40:00Z；
+  # 仅对 type:file 生效，RTSP 源走自己的真实采集时间（SEI/decode_time）。
+  # 注：west0914.mp4 的 creation_time 为 23:39:57Z（早 3 秒），统一锚点下 west 会偏 3 秒（已确认接受）。
+  # 注：east0914.mp4 实为 25fps（PTS 步长 40ms，非 80ms）；north/south/west 为 12.5fps（80ms）。
+  # 注：video_start_epoch 必须 <= 当前时间（契约 observed_at <= now，代码无未来时间戳拦截）。
+  #     缺省=禁用（回退 capture_source）；显式写 0 会被校验拒绝。
+  video_start_epoch: 1789342800
   # 注意：四台相机尚未 NTP 同步，SEI 为各相机自身时钟，跨相机「同一时刻同一时间戳」
   #       目前无法由 SEI 直接保证；真实 RTSP 部署前需解决相机 NTP 同步或做 SEI 时钟偏移标定。
 

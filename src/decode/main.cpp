@@ -389,6 +389,12 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
       double t = 0.0;
       if (ParseSeiCaptureTime(packet.data(), packet.size(), &t)) sei_ts = t;
     }
+    // File source with a configured epoch anchor: capture time = anchor + PTS
+    // (maps the video's PTS timeline back to NTP epoch). RTSP keeps its own
+    // real capture-time source (SEI / decode_time) — never altered by this.
+    if (sc.type != "rtsp" && topt.video_start_epoch > 0.0 && pts >= 0.0) {
+      sei_ts = topt.video_start_epoch + pts;
+    }
     pkt_capture.push_back(sei_ts);
     while (true) {
       HbVdec::FeedResult fr = dec.Feed(

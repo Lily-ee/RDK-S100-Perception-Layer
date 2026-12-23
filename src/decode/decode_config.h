@@ -27,6 +27,12 @@ struct VideoOptions {
 struct TimeOptions {
   std::string capture_source = "sei";  // sei | rtcp_sr | decode_time
   int slot_ms = 80;                    // observed_at slot size in ms
+  // File-source PTS + epoch anchor: when > 0 and the source is a file, the
+  // capture time becomes video_start_epoch + source PTS (maps video time back
+  // to NTP epoch). Key omitted = disabled (fall back to capture_source logic);
+  // an explicit 0 is rejected by LoadTimeOptions (must be > 0). Must be <= now
+  // (contract: observed_at <= now); no future-timestamp guard in code.
+  double video_start_epoch = 0.0;
 };
 
 // Shared-memory bridge options (config/app.yaml `shm:` section).
@@ -47,7 +53,8 @@ bool LoadStreamConfigs(const std::string& yaml_path,
 bool LoadVideoOptions(const std::string& yaml_path, VideoOptions* out,
                       std::string* error);
 
-// Parses the time-level options (`time.capture_source`, `time.slot_ms`).
+// Parses the time-level options (`time.capture_source`, `time.slot_ms`,
+// `time.video_start_epoch`).
 bool LoadTimeOptions(const std::string& yaml_path, TimeOptions* out,
                      std::string* error);
 
