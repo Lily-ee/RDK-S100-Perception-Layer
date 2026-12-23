@@ -6,7 +6,9 @@
 
 - `frame_shm.h` / `frame_shm.cpp`：C++ 写端（解码侧 `src/decode/vdec` 使用）。
 - `frame_shm.py`：Python 读端（推理侧 `FrameShmReader.read_latest()` 取最新帧、
-  `read_since()` 按 seq 顺序消费，供跟踪逐帧处理）。
+  `read_since()` 按 seq 顺序消费，供跟踪逐帧处理）。`FrameShmReader.open(wait_s)`
+  可轮询等待 shm 出现（默认 0=立即抛错；`main.py` 传 `wait_s=1.0`，因 main 先起时
+  shm 尚由 vdec 稍后创建）。
 - 字节布局与 seqlock（丢旧取新背压）协议见 `frame_shm.h` 头注释；参数来自
   `config/app.yaml` 的 `shm:` 段（`name`、`slots_per_stream`）。
 - NV12 紧密打包：先 Y（frame_w×frame_h）再 UV（frame_w×frame_h/2），

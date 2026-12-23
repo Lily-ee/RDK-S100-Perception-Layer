@@ -6,7 +6,7 @@ LaneMap（各自 4096×2160 图像坐标系）。解码侧（C++ vdec）写共�
 
 用法（项目根目录）：
     python3 src/main.py [--config config/app.yaml] [--lanes config/lanes.yaml]
-                        [--max-frames N] [--idle-exit-s S]
+                        [--max-frames N] [--idle-exit-s S] [--output PATH]
 """
 from __future__ import annotations
 

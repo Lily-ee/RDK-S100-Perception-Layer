@@ -42,7 +42,10 @@ make -C src/decode clean
 
 ## 时间戳（config/app.yaml `time.capture_source`，当前设为 `decode_time`）
 
-- 当前配置：`decode_time`（MP4 回放阶段：4 路 mp4 的 SEI 为 type 229、1 字节 payload，不含时间）。
+- **file 源**（`type: file`）且配置了 `time.video_start_epoch` 时：`ts_capture = video_start_epoch + 源 PTS`
+  （如 1789342800 + PTS），把视频时间映射回 NTP epoch；RTSP 源**不**走此路径。
+- 否则按 `capture_source` 逻辑：
+  - 当前配置：`decode_time`（MP4 回放阶段：4 路 mp4 的 SEI 为 type 229、1 字节 payload，不含时间）。
 - `sei`：从 H.264 SEI（payloadType 5, user_data_unregistered，16 字节 UUID + 8/4 字节
   epoch）解析采集时刻；**当前 4 路 MP4 的 SEI 为 type 229、1 字节 payload，不含时间**，
   因此自动回退为 CLOCK_REALTIME（解码帧回调时刻）并打印一次 warning。

@@ -1,7 +1,7 @@
 # src —— ZhengYuan_Visual 感知层源码说明
 
 > 本文档描述 `src/` 下主要代码的结构、数据流与运行方式，内容以 `main` 分支
-> （`1f1824e`）的实际代码为准。仅写有代码/实测证据支撑的结论；【待验证】项明确标注。
+> （`10d582f`）的实际代码为准。仅写有代码/实测证据支撑的结论；【待验证】项明确标注。
 
 ---
 
@@ -13,8 +13,12 @@
   `PerceptionFrame` JSON 形式交给外部决策层 `smart-traffic-control`，用于
   「停止线前等待车辆计数 → 逻辑决策」。
 - **已确认输入**：4 路视频源，单路 4K@12.5（帧周期 80ms）；当前以 4 路 MP4 回放
-  （`video/20260914/*.mp4`）代替现场 RTSP；相机支持 NTP（当前 `time.capture_source`
-  设为 `decode_time`，因为 4 路 MP4 的 SEI 不含采集时刻）。
+  （`video/20260914/*.mp4`）代替现场 RTSP；相机支持 NTP。当前 `time.capture_source`
+  设为 `decode_time`，但 **file 源** 额外配置了 `time.video_start_epoch`（1789342800），
+  使 `ts_capture = video_start_epoch + 源 PTS`（见 §6.2）。
+- **MP4 模仿 RTSP 与真实 RTSP 是两条独立的路**：任何为 MP4 加的能力（PTS 墙钟节拍、
+  PTS+epoch 时间戳）**只在 `type: file` 生效**；`type: rtsp` 走自己的真实采集时间
+  （SEI/decode_time）、不节拍，不被 MP4 的模拟改动影响。
 - **输出契约（硬约束）**：
   1. `observed_at` 用同一 NTP 时钟、单位秒、**必须 ≤ now**；
   2. **8 个规范 lane_id**（`north/east/south/west` × `through/left`），多出/拼错即抛错；
@@ -53,10 +57,11 @@
 | 目标跟踪 | `src/tracker/` | ByteTrack（每路独立实例）+ 全局 `track_id` 命名空间偏移 |
 | 通道映射 | `src/output/lane_map.py` | `LaneMap`（点内判）+ `anchor_point`（框底边中点）；当前位于 `src/output/` |
 | 输出组装 | `src/output/assemble.py`、`schema.py` | 组装 `PerceptionFrame`、契约校验、原子写 |
-| 入口 | `src/main.py` | Python 流水线主循环（串行基线，单线程循环 4 路） |
+| 入口 | `src/main.py`（推理/组装流水线）、`src/run.py`（一键启动编排） | `main.py` 串行基线、单线程循环 4 路；`run.py` 编排 main 先起 + vdec 后起 |
 
 > 说明：架构设计中的「车道映射 + 测速并迁入 `src/speed/`」「调试 JSONL」「离线标注
-> 视频」「解码 PTS 节拍」等属后续分支/stash 中的工作，**当前 `main` 尚未包含**。
+> 视频」等属后续分支/stash 中的工作，**当前 `main` 尚未包含**。
+> 「解码 PTS 节拍」与「file 源 ts_capture=PTS+epoch」**已合入 `main`**（见 §5/§6）。
 
 ---
 
@@ -78,7 +83,8 @@
 ```
 src/
 ├── main.py              # Python 流水线入口（取帧→检测→跟踪→车道→组装→写 JSON）
-├── pipeline.py          # 占位（未使用）
+├── run.py               # 一键启动编排（先 main 后 vdec；自动 make、清旧 shm）
+├── run.md               # 一键启动说明
 ├── decode/
 │   ├── main.cpp         # C++ 解码入口（vdec）
 │   ├── Makefile         # 构建 vdec
@@ -101,7 +107,7 @@ src/
 │   ├── schema.py        # VehicleObservation / DownstreamReport / PerceptionFrame
 │   ├── assemble.py      # assemble() + atomic_write_json()
 │   └── lane_map.py      # LaneMap + anchor_point
-├── process/ logger/ README.md  # 占位/说明
+├── process/ logger/ README.md  # 占位目录（当前无代码，见对应 README）
 ```
 - 其他：`adapt/`（VPU/VPS 硬件封装）、`config/`（`app.yaml`、`lanes.yaml`）、
   `models/`（模型，`.gitignore` 忽略）、`docs/`（设计文档）、`video/`（素材，不入库）、
@@ -111,18 +117,25 @@ src/
 
 ## 5. 详细运行说明
 
-**C++ 解码侧构建**（项目根目录）：
+**一键启动（推荐）**（项目根目录）：
 ```bash
-make -C src/decode        # 产物 src/decode/vdec；make -C src/decode clean
+python3 src/run.py        # 自动 make 构建 + 先起 main.py、后起 vdec（每路默认 750 帧）
 ```
+`run.py` 的启动顺序（**必须 main 先起**）：自动 `make -C src/decode` → 清旧 shm →
+起 `main.py`（后台）→ 起 `vdec` → 等结束、汇总退出码、清 shm。若 vdec 先跑完，
+共享内存环（8 槽）只剩每路最后 8 帧，`main.py` 只能处理 32 帧（实测）。
+参数/退出码/常见问题见 `src/run.md`。
 
-**依次运行（板端）**：
+**手动运行（两步，顺序不能反）**（项目根目录）：
 ```bash
-# 1) 解码：写共享内存（默认无文件输出）
-./src/decode/vdec --config config/app.yaml --frames 300
+# 0) 构建 C++ 解码侧（产物 src/decode/vdec）
+make -C src/decode
 
-# 2) 推理/组装：从共享内存取帧 → 检测 → 跟踪 → 车道 → 原子写 JSON
-python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
+# 1) 先起 main.py（后台）：等共享内存出现后取帧 → 检测 → 跟踪 → 车道 → 原子写 JSON
+python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml &
+
+# 2) 再起 vdec（写共享内存；file 源按各自源 PTS 节拍：north/south/west 12.5fps、east 25fps）
+./src/decode/vdec --config config/app.yaml --frames 750
 ```
 **关键参数**：
 - `vdec`：`--config`、`--frames N`（每路最多解码 N 包，默认全部）、`--keep N`
@@ -130,6 +143,8 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
   `--stream ID`（只解一路）；源 `w/h` 必须与配置一致（否则该路失败 rc=1）。
 - `main.py`：`--max-frames N`（累计帧数上限，0=不限）、`--idle-exit-s S`
   （无新帧超时退出）、`--output PATH`（覆盖 `output.path`，调试）。
+- `run.py`：`--frames N`（默认 750）、`--config/--lanes`、`--max-frames`、`--output`、
+  `--no-build`（跳过 make）、`--keep-shm`（保留 shm，默认清理）。
 
 **输出**：`perception.json` 写到 `config/app.yaml` 的 `output.path`
 （默认 `/var/run/traffic-control/perception.json`，原子写）。
@@ -147,7 +162,12 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
 
 ### 6.2 配置（`config/app.yaml`）
 - `video.streams`：4 路源（`type: file` + MP4；RTSP 预留）；`shm`（`name`、`slots_per_stream`）；
-- `time`：`capture_source: decode_time`、`slot_ms: 80`；
+- `time`：`capture_source: decode_time`、`slot_ms: 80`；**`video_start_epoch: 1789342800`**
+  （file 源：`ts_capture = video_start_epoch + 源 PTS`，把视频时间映射回 NTP epoch；
+  1789342800 = 2026-09-14 07:40:00 CST，视频 creation_time 佐证。仅 `type: file` 生效，
+  RTSP 走自己的真实采集时间。east0914.mp4 实为 25fps（PTS 步长 40ms），
+  north/south/west 为 12.5fps（80ms）；west 的 creation_time 早 3 秒，统一锚点下
+  west 时间戳会偏 3 秒（已确认接受））；
 - `model`：path/classes/score_thres/nms_thres；
 - `tracker`：`track_high_thresh: 0.35`、`track_low_thresh: 0.1`、`new_track_thresh: 0.4`、
   `track_buffer: 100`、`match_thresh: 0.85`、`fuse_score: true`、`global_offset: 100000000`；
@@ -168,7 +188,9 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
   ]
 }
 ```
-- 时间戳语义（architecture §6）：`detections[].observed_at` = 视频处理时间（80ms 槽量化）；
+- 时间戳语义（architecture §6）：`detections[].observed_at` = 视频处理时间（file 源为
+  `video_start_epoch + 源 PTS` 后按 80ms 槽量化）。north/south/west 源 PTS 步长 80ms
+  → 每帧一个槽（均匀 80ms）；east 源为 25fps（PTS 步长 40ms）→ 槽量化后相邻两帧落同一槽。
   顶层 `observed_at` = 组装时刻；`downstream[].observed_at` = 组装时刻（本阶段无下游测量）。
 - 决策层 JSON **不含 bbox / class_name** 等调试字段。
 
@@ -180,12 +202,14 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
 1. 按 `video.streams` 为每路起线程（`i` 绑 CPU1..4）；`StreamSource` 打开（MP4/RTSP）；
 2. `HbVdec::Open`（VPU 硬解）；`MakeLetterboxParams` + `HbVps::Open`（VPS PYM 缩放）；
 3. 喂包循环：`src.Next()` →（MP4 按源 PTS 节拍，见注）→ `dec.Feed` / `dec.Drain`；
-4. 帧回调：`NowRealtimeSeconds`（或 SEI 时间）→ `QuantizeToSlot`（80ms 槽）→
-   `vps.Scale` → `ComposeLetterbox` → `shm->Write(stream_id, seq, ts_capture, observed_at, y, uv)`；
+4. 帧回调：`ts_capture`（file 源 = `video_start_epoch + 源 PTS`；RTSP = SEI/decode_time）
+   → `QuantizeToSlot`（80ms 槽）→ `vps.Scale` → `ComposeLetterbox` →
+   `shm->Write(stream_id, seq, ts_capture, observed_at, y, uv)`；
 5. 收尾 `FeedEos` + 排空；返回各流 `ok/packets/decoded/scaled`。
 
-> 注：`main` 当前**未包含**「按源 PTS 墙钟节拍」改动（在 stash/后续分支）；当前文件源
-> 为尽快解码，多个帧可能落在环内并被覆盖（丢旧取新）。
+> 注：file 源喂包前按**源 PTS 墙钟节拍**（`sleep_until`，12.5fps → 80ms/帧）模拟
+> RTSP 到达节奏（`pace = (sc.type != "rtsp")`）；RTSP 源本身实时到达，不节拍。
+> 实测 30 帧 wall≈3.1s；端到端 `processed` 从 65→113、750 帧/路时 2999/3000。
 
 **入口二：Python 流水线（`src/main.py` → `main()`）**
 1. `load_config` 读 `app.yaml` + `lanes.yaml` → 建 `Yolo11BpuDetector`、每路
@@ -218,9 +242,13 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
   - 推理：4 路各检出 12~22 辆车，坐标落在 [0,4096]×[0,2160]，单帧推理约 5.4ms。
   - 跟踪：单路 20 帧 ID 稳定；4 路 track_id `100000001/200000002/300000003/400000004` 无冲突。
   - 组装：`observed_at ≤ now`、8 下游 null、无 bbox、字段精确为契约字段。
+  - 单帧耗时分解（main.py 主线程）：detect 7.25ms / track 6.69ms / lane 0.09ms /
+    assemble 0.10ms ≈ 14.1ms；线程 CPU：vdec 解码线程×4 各 ~2%，main 主线程 ~43%。
+    VPU/BPU 利用率无系统计数器可读（`hbtop`/`hb_monitor` GLIBC 不匹配、`/proc/bpu0_*` 无权限）。
+  - 节拍后 750 帧/路实测：`processed=2999/3000`（99.97%）；`--frames 30` 时 `processed=89`。
 - **已知缺口/待验证**：
-  - **串行基线吞吐**：单推理线程循环 4 路，吞吐是否满足 4 路×12.5fps（50fps）为
-    【待验证】；共享内存环容量 8 槽（约 0.64s），解码快于处理时会「丢旧取新」。
+  - **串行基线吞吐**：单推理线程循环 4 路；节拍（生产节奏=80ms/帧）下 2999/3000 能跟上，
+    余量为单帧 ≈14.1ms vs 20ms 预算；更高负载或 MP4 无节拍时可能丢帧。
   - 测速未启用（`speed.enabled: false`）；下游占用全部占位 null。
   - RTSP 仅代码/配置预留，未接真机验证。
 - **运维**：输出目录 `output/`、临时目录 `tmp/`（均不入库）；`logs/` 目前为**预留**
@@ -258,8 +286,9 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml
    │  (src/decode: StreamSource 解封装 → AVCC→AnnexB + SPS/PPS)
    ▼
 VPU 硬解 4K (HbVdec, 每路一线程, 绑 CPU1..4)
-   │  ★帧回调: 取时间戳(NowRealtimeSeconds) → 80ms 槽量化
-   ▼   │    ts_capture = NowRealtimeSeconds()  (CLOCK_REALTIME)
+   │  ★帧回调: 取时间戳 → 80ms 槽量化
+   ▼   │    file 源: ts_capture = video_start_epoch + 源PTS (由 PTS 墙钟节拍到达)
+   │        RTSP 源: ts_capture = SEI/decode_time (真实采集时间)
    │        observed_at = QuantizeToSlot(ts_capture, 80ms)
    ▼
 VPS 硬件缩放 4096×2160 → 960×506 (HbVps PYM)
@@ -300,4 +329,6 @@ ByteTrack 跟踪 (每路独立实例)
 /var/run/traffic-control/perception.json  ← 决策层读取
 
 
-注意：当前 capture_source: decode_time，所以 ts_capture 是“解码这一帧那一刻的墙钟”，不是相机真正的采集时刻（MP4 的 SEI 不含时间，交接文档已记录）
+注意：当前 file 源用 `video_start_epoch + 源 PTS` 作 ts_capture（north/south/west 源 PTS 步长
+80ms → 均匀 80ms；east 为 25fps → 步长 40ms、槽量化后每槽 2 帧；RTSP 仍用 SEI/decode_time
+真实采集时间）。`capture_source: decode_time` 仅在未配 video_start_epoch 或 RTSP 回退时生效。
