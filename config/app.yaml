@@ -47,7 +47,7 @@ video:
 # 共享内存桥（解码侧 C++ → 推理侧 Python，architecture §5/§6）
 shm:
   name: /zhenguan_visual_frames   # POSIX shm 对象名（必须以 / 开头）
-  slots_per_stream: 8             # 每路环形槽数（丢旧取新背压）
+  slots_per_stream: 12            # 每路环形槽数（丢旧取新背压；8→12 约 +22MB，吸收消费抖动）
 
 # 模型（.hbm 已在 models/，路径被 .gitignore 忽略、板端已存在）
 model:
