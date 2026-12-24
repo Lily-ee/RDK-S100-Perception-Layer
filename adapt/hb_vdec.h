@@ -23,8 +23,10 @@ class HbVdec {
 
   // Initializes + configures + starts the decoder for NV12 output.
   // width/height only size the bitstream buffer (no scaling here).
+  // bitstream_buf_count 8 (was 6): gives more headroom for I-frame bursts
+  // (measured cur_in peak 5 vs threshold 6; now threshold 8).
   bool Open(Codec codec, int width, int height, int frame_buf_count = 6,
-            int bitstream_buf_count = 6, int bitstream_buf_size = 0);
+            int bitstream_buf_count = 8, int bitstream_buf_size = 0);
   // Stops + releases the decoder. Safe to call multiple times.
   void Close();
 
