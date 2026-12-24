@@ -203,7 +203,10 @@ StreamResult RunOne(const StreamConfig& sc, int cpu, const VideoOptions& vopt,
   }
 
   HbVdec dec;
-  if (!dec.Open(HbVdec::Codec::kH264, src_w, src_h)) {
+  // bitstream_buf_count=8 (default 6): extra input-buffer headroom for
+  // I-frame bursts.
+  if (!dec.Open(HbVdec::Codec::kH264, src_w, src_h, /*frame_buf_count=*/6,
+                /*bitstream_buf_count=*/8)) {
     r.error = "decoder open failed";
     return r;
   }
