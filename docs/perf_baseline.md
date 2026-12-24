@@ -69,7 +69,8 @@ processed=5590 frames, emitted=1225, detections=16205
 [run] vdec rc=0, main rc=0
 ```
 （`processed=5590` = 4 路×1400 中 main.py 实际处理的帧数；**少于 4×1400 的原因是共享内存环
-`slots_per_stream=8` 的「丢旧取新」**（`src/common/frame_shm.py` 注释「已被覆盖的旧帧…自然读不到」）——
+`slots_per_stream=8` 的「丢旧取新」**（本次测量时槽数为 8；现为 12，见 `config/app.yaml`）
+（`src/common/frame_shm.py` 注释「已被覆盖的旧帧…自然读不到」）——
 main.py 消费速度跟不上时，被覆盖的旧帧读不到。**不是**因为 east 25fps。）
 
 ### 2.1 VPU / BPU 占用率（hrt_ucp_monitor，112 个 1s 样本）

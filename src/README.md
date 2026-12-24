@@ -123,7 +123,8 @@ python3 src/run.py        # 自动 make 构建 + 先起 main.py、后起 vdec（
 ```
 `run.py` 的启动顺序（**必须 main 先起**）：自动 `make -C src/decode` → 清旧 shm →
 起 `main.py`（后台）→ 起 `vdec` → 等结束、汇总退出码、清 shm。若 vdec 先跑完，
-共享内存环（8 槽）只剩每路最后 8 帧，`main.py` 只能处理 32 帧（实测）。
+共享内存环每路只有 `slots_per_stream`（当前 12）槽，若 vdec 先跑完，`main.py` 只能处理
+每路最后 12 帧（8 槽时实测 `processed=32`；12 槽时为 48，未单独实测）。
 参数/退出码/常见问题见 `src/run.md`。
 
 **手动运行（两步，顺序不能反）**（项目根目录）：
@@ -155,8 +156,8 @@ python3 src/main.py --config config/app.yaml --lanes config/lanes.yaml &
 
 ### 6.1 共享内存布局（`src/common/frame_shm.h`）
 `ShmHeader(64B) + 每路 num_slots × [seqlock(8B) + ShmFrameMeta(40B) + NV12(1,382,400B)]`。
-`buf_id = seq % slots_per_stream`，`NV12` 紧密打包（先 Y 后 UV）。容量 4 路 × 8 槽 ≈ 42.2MB
-（44,238,400 B = 64 + 4×8×(48 + 1,382,400)）。
+`buf_id = seq % slots_per_stream`，`NV12` 紧密打包（先 Y 后 UV）。容量 4 路 × 12 槽 ≈ 66.4MB
+（66,357,568 B = 64 + 4×12×(48 + 1,382,400)）；8 槽时为 42.2MB / 44,238,400 B。
 写端每路一个解码线程（seqlock，丢旧取新、不阻塞）；读端 `read_since(stream_id, last_seq)`
 按 `seq` 升序取新帧。
 
@@ -297,11 +298,11 @@ VPS 硬件缩放 4096×2160 → 960×506 (HbVps PYM)
 letterbox 补边 → 960×960 NV12 (ComposeLetterbox, pad 127/128)
    │
    ▼
-★共享内存: 每路 8 槽的环形缓冲 (frame_shm)
+★共享内存: 每路 12 槽的环形缓冲 (frame_shm; slots_per_stream=12)
    │  写: seqlock + 丢旧取新 (不阻塞)
    │  ├─ ShmHeader(64B)
    │  ├─ 每路槽: seqlock(8) + FrameMeta{stream_id,seq,buf_id,ts_capture,observed_at}(40) + NV12(1,382,400)
-   │  └─ buf_id = seq % 8
+   │  └─ buf_id = seq % slots_per_stream
    ▼
 Python 读: FrameShmReader.read_since(stream_id, last_seq)
    │  (按 seq 升序取新帧; seqlock 双读校验)

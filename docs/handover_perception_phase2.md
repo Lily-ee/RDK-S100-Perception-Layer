@@ -45,7 +45,7 @@ detect 7.25ms / track 6.69ms / lane 0.09ms / assemble 0.10ms ≈ 14.1ms。
 - **丢帧**：无节拍时 1833/3000；节拍后 2999/3000（**节拍是丢帧改善的关键**）。
 - **线程**：vdec 4 解码线程绑 CPU1..4（各 ~2% CPU）；main.py **单线程、未绑核**（~43% CPU）。
 - **VPU/BPU 利用率不可读**（无 sysfs 计数器；`hbtop`/`hb_monitor` 因 GLIBC 不匹配跑不了；`/proc/bpu0_*` 无权限）。
-- 共享内存：4 路×8 槽 ≈ 42.2MB（44,238,400 B）；layout 见 `src/common/frame_shm.h`。
+- 共享内存：4 路×12 槽 ≈ 66.4MB（66,357,568 B；8 槽时为 42.2MB / 44,238,400 B）；layout 见 `src/common/frame_shm.h`。
 - 模型：`models/ftbdd_960_bigcal_nash_e_960x960_nv12.hbm`（6,492,344 B，3 类 car/bus/van，960×960 NV12，输出 `[1,7,18900]` INT16）。
 - 数据：`video/20260914/{north,east,south,west}0914.mp4`（4096×2160，约 600~606s；north/south/west 12.5fps，east 25fps）。
 
@@ -84,7 +84,8 @@ detect 7.25ms / track 6.69ms / lane 0.09ms / assemble 0.10ms ≈ 14.1ms。
 **步骤**：
 1. 量化各阶段耗时（已测：detect 7.25 / track 6.69 / lane 0.09 / assemble 0.10 ms）。
 2. 评估按 `docs/architecture.md` §8 并行化（4 worker 线程共享 1 个 model；注意 Python GIL、ByteTrack 纯 Python 的 GIL 竞争——可考虑每路一进程）、或单帧时延优化。
-3. 评估共享内存环容量（当前 8 槽：按 12.5fps 约 0.64s；east 25fps 下约 0.32s）是否需要加大。
+3. 评估共享内存环容量（当前 **12 槽**：按 12.5fps 约 0.96s；east 25fps 下约 0.48s）。
+   （历史：8 槽时 12.5fps 约 0.64s / east 约 0.32s；8→12 后实测丢掉帧 5~7→1~2。）
 **验收**：稳定 `processed ≈ 总帧数`（无节拍/高负载下也达标），给出证据。
 
 #### P0-4 下游占用 `occupancy`（目前全部占位 `null`）

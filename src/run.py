@@ -6,7 +6,7 @@
                        [--max-frames N] [--output PATH] [--no-build]
                        [--keep-shm]
 
-启动顺序（关键，避免「vdec 先跑完只剩环里最后 8 帧」）：
+启动顺序（关键，避免「vdec 先跑完只剩环里最后 N 帧」）：
     1) 构建 C++ 解码侧（make -C src/decode；失败则中止）
     2) 清理旧的共享内存对象 /dev/shm/zhenguan_visual_frames
     3) 先起 python3 src/main.py（后台，等共享内存有帧）
